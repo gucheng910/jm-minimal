@@ -103,6 +103,22 @@
   const PAID_AID = "70001";
   const PAID_PRICE = 30;
   const detail = (id) => ({ id, name: "详情" + id, author: ["作者甲", "作者乙"], tags: ["巨乳", "無修正", "中文"], actors: ["登场甲", "登场乙"], related_list: mk("REL", 3, "作者甲"), total_photos: 42, description: LONG_DESC, series: [], price: "", purchased: false });
+  /**
+   * 书级详情桩（aid=910001）：这本书的 **id 不是任何一话** —— 库里按书 id 打开的连载卡片
+   * 就是这种形态（docs/28：封面/简介/目录只能从书 id 取）。用它守住"点立即阅读要落到一话"。
+   */
+  const BOOKISH = "910001";
+  const BOOKISH_CHAPTERS = [{ id: "910011", name: "", sort: "1" }, { id: "910012", name: "第2话", sort: "2" }];
+  const bookishDetail = (id) => {
+    const isBook = String(id) === BOOKISH;
+    const ch = BOOKISH_CHAPTERS.find((c) => c.id === String(id));
+    return {
+      id, name: isBook ? "书级连载B" : "书级连载B-" + (ch ? ch.name : ""),
+      author: ["作者丙"], tags: ["韩漫"], actors: [], related_list: [], total_photos: 120,
+      description: "书级详情的简介（id 不是任何一话）",
+      series: BOOKISH_CHAPTERS, series_id: BOOKISH, price: "", purchased: false
+    };
+  };
   const json = (data) => new Response(JSON.stringify({ code: 200, data }), { status: 200, headers: { "content-type": "application/json" } });
   // 1x1 PNG：缓存中心/阅读器会真实 fetch 图片，桩必须给回可缓存响应（cachePage 要求 resp.ok）
   const PNG = (() => {
@@ -187,7 +203,10 @@
     // 这一类回归（骨架屏/加载态）只有在加载窗口里才看得见 —— 秒回时骨架可能一帧都没画出来
     // 就已经被内容替换掉了，于是"骨架根本不画"的 bug 在测试里照样是绿的。
     const delayMap = window.__delayMap || (window.__delayMap = {});
-    const delayMs = Number(delayMap[p] || 0);
+    // 键既可以是路径（"album"），也可以是「路径?id」（"album?900001"）——后者用来只拖慢
+    // **连载的书级补全**那次请求，验证"话级回包一到就开读、不等书级"。
+    const delayKey = p + "?" + String(u.searchParams.get("id") || u.searchParams.get("aid") || "");
+    const delayMs = Number(delayMap[delayKey] || delayMap[p] || 0);
     if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
     // ── GitHub Releases：更新提示的桩（v3.16）────────────────────────────
     // ⚠️ **默认必须返回失败**：这是个全局的 fetch 桩，42 支别的驱动都在用它 ——
@@ -261,7 +280,7 @@
     if (p === "album") {
       const id = u.searchParams.get("id");
       window.__reqs.push({ path: p, id });
-      const d = isSeriesId(id) ? seriesDetail(id) : detail(id);
+      const d = isSeriesId(id) ? seriesDetail(id) : (String(id) === BOOKISH || BOOKISH_CHAPTERS.some((c) => c.id === String(id))) ? bookishDetail(id) : detail(id);
       // 收藏态由 /favorite 的开关驱动，便于 e2e 验证「收藏 → 取消收藏」往返
       d.is_favorite = Boolean(window.__fav && window.__fav.has(String(id)));
       // 付费桩（aid=70001）：购买前 purchased 为假值，购买后返回**非空字符串 "0"** ——

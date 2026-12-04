@@ -39,6 +39,7 @@ import LibPage from "./ui/LibPage";
 import TagBlockSetting from "./ui/TagBlockSetting";
 import DnsGuide from "./ui/DnsGuide";
 import CustomUiPage from "./ui/CustomUiPage";
+import { ThemeScaleEntry } from "./ui/ThemeScalePanel";
 import type { DailyPayload, MemberInfo, PaymentPayload, SettingConfig } from "./core/types";
 
 interface DemoState {
@@ -50,13 +51,12 @@ interface DemoState {
   msg: string;
 }
 
-/** 把原始错误字符串转成用户友好提示；网络类错误附加"去配 DNS"建议（分平台文案，见 core/platform） */
-function friendlyError(raw: string): string {
-  if (/[network]|[timeout]|fetch failed|Failed to fetch|network/i.test(raw)) {
-    return "网络连接失败 · " + DNS_HINT;
-  }
-  return raw;
-}
+/**
+ * 错误文案映射已抽到 `core/errorText`（有单测）：原来这里的正则 `/[network]|[timeout]|…/`
+ * 是**字符类**（匹配 n/e/t/w/o/r/k 任一个字母），于是 `api error code=401` 被判成"网络错误"，
+ * 登录失败全被显示成「网络连接失败 · 请配 DNS」—— 让人白去折腾 DNS。
+ */
+import { friendlyError } from "./core/errorText";
 
 function fmt(v: unknown): string { return v === null || v === undefined || v === "" ? "-" : String(v); }
 
@@ -220,6 +220,13 @@ export default function App() {
     prewarmOnGate();
   }, [ageGate]);
 
+  /**
+   * 外观备份导入（core/themeScale.importThemeBundle）把 UI_KEYS.theme 写回 localStorage，
+   * 但 `dark` 是这里的 useState，没人通知就永远停在旧值 —— 收到广播后重读一次。
+   * 刻意不传布尔值：偏好有"跟随系统"这一档，判定逻辑只该在 core/theme 里有一份。
+   */
+  useEffect(() => on("jm:theme", () => setDark(initialDark())), []);
+
   useEffect(() => {
     try {
       if (dark) document.documentElement.setAttribute("data-theme", "dark");
@@ -382,6 +389,8 @@ export default function App() {
     emit("jm:back", back);
     if (back.consumed) return;
     if (tab !== "home") {
+      // 同上：切回首页前先让当前 tab（分类/搜索）记住它自己的列表位置
+      emit("jm:saveListPos");
       setTab("home");
       window.scrollTo(0, 0); // 两参数形式：WebView < 61 不支持字典签名
       return;
@@ -728,6 +737,8 @@ export default function App() {
     // 切 tab 就是离开收藏/足迹的语境：把浮层收掉（否则它会一直挂在列表上方）
     setLibPanel(null);
     setLibBehind(false);
+    // 先让当前 tab 的列表记下位置：下面那次 scrollTo(0,0) 会把它的 scroll 事件冲成 0
+    emit("jm:saveListPos");
     setTab(action);
     window.scrollTo(0, 0); // 两参数形式：WebView < 61 不支持字典签名
     setTimeout(() => emit("jm:nav", action), 80);
@@ -738,7 +749,17 @@ export default function App() {
       navTo("home");
       return;
     }
-    // 已在首页：回到顶部并通知首页实例刷新推荐内容
+    /**
+     * 已经在首页：先问一下"是不是有层盖在列表上"（详情 / 阅读器 / 搜索层）。
+     *
+     * 有层时这次点击**只负责退出**：不刷新内容、不回顶。以前这里无条件
+     * `scrollTo(0,0)` + 刷新推荐，于是"在详情页点底栏首页"会把列表换成一批新的
+     * 随机推荐并停在顶部 —— 与"列表位置丢失"在用户眼里是同一件事（docs/37）。
+     * 真在列表页（没有层）时，仍然按老行为回顶 + 刷新。
+     */
+    const exit = { handled: false };
+    emit("jm:exitToHome", exit);
+    if (exit.handled) return;
     setLibPanel(null);
     setLibBehind(false);
     window.scrollTo(0, 0); // 两参数形式：WebView < 61 不支持字典签名
@@ -782,6 +803,8 @@ export default function App() {
   async function openSettings() {
     setLibPanel(null);
     setLibBehind(false);
+    // 进设置页同样离开列表：记下位置，回来才不会在顶部
+    emit("jm:saveListPos");
     setTab("settings");
     window.scrollTo(0, 0); // 两参数形式：WebView < 61 不支持字典签名
     // 同步 client 侧已就绪的配置快照（不重复 getSetting，避免覆盖已选好的图床域名）
@@ -883,6 +906,12 @@ export default function App() {
           <span className="chev">›</span>
         </button>
       </div>
+
+      {/* 全局外观（圆角 / 字号 / 留白 / 强调色）：与「自定义 UI」正交 ——
+          上面那条按**页面/区块**调结构与观感，这一条调**全局基准**。
+          单独成组而不是并进上面那一组：两者的作用范围不同，并排放会让"到底改的是哪儿"更含糊。 */}
+      <p className="sectitle">全局外观</p>
+      <ThemeScaleEntry />
 
       {!logged && (
         <div className="card row">
@@ -1149,6 +1178,9 @@ export default function App() {
             // 这里**不关**浮层：只让它在详情渲染出来后藏到后面（隐藏由 jm:detailOpened 触发），
             // 于是从详情返回时回到的还是这份列表，而不是首页。
             // 藏的动作不能放在点击瞬间——那 120ms 里详情还没出来，中间会先露一下主页。
+            // 先记下当前 tab 的列表位置：下面 setTab + scrollTo(0,0) 会把它冲成 0，
+            // 详情页返回时首页就会"刚好停在顶部"（真机反馈过）。
+            emit("jm:saveListPos");
             setTab("home");
             window.scrollTo(0, 0); // 两参数形式：WebView < 61 不支持字典签名
             setTimeout(() => emit("jm:openAid", String(aid)), 120);

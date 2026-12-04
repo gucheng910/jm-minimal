@@ -6,7 +6,7 @@ export const HOST_KEY_SECRET = "diosfjckwpqpdfjkvnqQjsik";
 export const SESSION_TTL_MS = 60 * 60 * 1000;
 
 /** 出包标识（诊断用，每次发布更新） */
-export const BUILD_TAG = "v20261015-2.3.0";
+export const BUILD_TAG = "v20261204-2.3.3";
 /**
  * 当前客户端版本号（由 UpdateSection / 侧边栏版本信息共用）。
  * 构建时由 vite.config.ts 的 define 从 package.json 注入 __APP_VERSION__，
@@ -92,6 +92,8 @@ export const UI_KEYS = {
   chromeLayout: "jmclient.chromeLayout.v1",
   /** 阅读器观感（滚动条 / 控制条自动隐藏时长）；结构见 core/readerStyle.ts */
   readerStyle: "jmclient.readerStyle.v1",
+  /** 全局外观（圆角 / 字号 / 疏密 / 强调色）；结构见 core/themeScale.ts */
+  themeScale: "jmclient.themeScale.v1",
   /** 看过的版本（更新日志弹过就写它）：{ version, at }；见 core/appVersion.ts */
   versionSeen: "jmclient.version.seen",
   /** 「不再提醒」跳过的**那一个**版本号；见 core/appVersion.ts */

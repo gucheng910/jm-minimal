@@ -32,7 +32,15 @@ export const SkeletonGrid = memo(function SkeletonGrid() {
           <div className="skeleton-thumb-wrapper">
             <div className="skeleton-thumb" />
           </div>
-          <div className="skeleton-title" />
+          {/*
+            标题条是**两条**（不是一条 40px 的整块）：真实卡片的标题是 15px × 1.35 × 2 行，
+            骨架要与它同构，加载完成时才不会跳动。单块 40px 在视觉上会被读成"第二个封面"。
+            扫光伪元素挂在 <i> 上（见 index.css 的 .skeleton-title i::after）。
+          */}
+          <div className="skeleton-title">
+            <i />
+            <i />
+          </div>
           <div className="skeleton-meta" />
         </div>
       ))}

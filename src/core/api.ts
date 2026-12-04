@@ -75,7 +75,11 @@ function kindOf(err: unknown): JmErrorKind | undefined {
 
 /** 服务端已经答复（`code !== 200`）——请求确实到达并被执行过，任何情况下都不得自动重发。 */
 function businessError(env: ApiEnvelope): JmError {
-  return markError(new Error("api error code=" + env.code + (env.msg ? "：" + env.msg : "")), "business");
+  // 服务端的错误文案有两个字段：`msg`（多数接口）与 `errorMsg`（**登录类接口**）。
+  // 只读 `msg` 的后果是「无效的用户名和/或密码」被吞成 `api error code=401`，
+  // 再被 App 的 friendlyError 误判成网络错误 → 用户按"配 DNS"折腾半天（2026-10-22 真实发生）。
+  const text = String(env.errorMsg || env.msg || "").trim();
+  return markError(new Error("api error code=" + env.code + (text ? "：" + text : "")), "business");
 }
 
 const AD_PATHS = ["ad_content_all", "advertise_all"];
@@ -97,6 +101,19 @@ const SOURCE_HEAD_TIMEOUT_MS = 4000;
 const SOURCE_PROBE_TIMEOUT_MS = 6000;
 /** 图床镜像池缓存时长：hosts 不会每秒变，进几次阅读器不该反复问 /setting */
 const HOST_POOL_TTL_MS = 10 * 60 * 1000;
+/**
+ * 进阅读器时**允许预检占用多久**（超过就先用原始 URL 开读，让页级重试/自愈去兜底）。
+ *
+ * 为什么必须有上限：`ensureReadableSource()` 的正常路径是 0~1 次 HEAD，但"当前图床挂了"
+ * 那一档会变成 HEAD(≤4s) + N 次 /setting + N 张真实取图(≤6s) —— 全部挡在**首屏**前面。
+ * 读者看到的就是"点了立即阅读，转圈十来秒才出第一页"。预检本来只是**画质/成功率**优化，
+ * 不该让阅读等待：超时先开读，换源交给页级重试（`PAGE_FAIL_HEAL_MIN` 页失败会自动换源）。
+ */
+const READ_PREFLIGHT_BUDGET_MS = 1500;
+/** 正文预取的有效期（详情页预取 → 用户点进阅读器；超过这个时间就当没有，重新取） */
+const READ_PREFETCH_TTL_MS = 120_000;
+/** 同时保留几条预取（只有详情页一条，留点余量给"返回再进另一话"） */
+const READ_PREFETCH_MAX = 3;
 
 function hostOf(url: string): string {
   try { return new URL(url).hostname; } catch { return ""; }
@@ -171,6 +188,12 @@ export class JMClient {
   private hostPool: { at: number; hosts: string[] } = { at: 0, hosts: [] };
   private preferredHost = "";
   private initPromise: Promise<string> | null = null;
+  /**
+   * 正文预取：key = `话id@图源`（图源不同 = 页 URL 完全不同，绝不能串用）。
+   * 详情页落地后先发一次 `/comic_read`，用户点「立即阅读」时直接兑现 → 阅读器不再转圈等首包。
+   * 只保留最近几条（见 READ_PREFETCH_MAX）；被 `getRead` 消费后即删除，避免"读到旧图源"。
+   */
+  private readPrefetch = new Map<string, { at: number; promise: Promise<ReadPayload> }>();
   /** relogin 单飞锁：并发 401 只触发一次登录 */
   private reloginPromise: Promise<MemberInfo | null> | null = null;
   /** 同秒 Token 签名 MD5 缓存 + 解密密钥记忆 */
@@ -783,12 +806,61 @@ export class JMClient {
    * 取一话的阅读数据（页 URL）。默认在建请求前做一次**正文图源预检**（见 ensureReadableSource）：
    * 进阅读器时"先静默测速、通过后才开始拉正文"，避免进去一片黑还得手动换源。
    * 内部已经刚测过源的地方（阅读器换源/测速）传 { preflight: false } 跳过。
+   *
+   * 两个与"进阅读器慢"直接相关的改动（v3.18）：
+   *  · **预取兑现**：详情页已经用 `prefetchRead()` 发过同一话 → 直接返回那次请求的结果，
+   *    进阅读器不再多发一次网络请求（详情页停留 >0.6s 时，阅读器几乎瞬开）；
+   *  · **预检有预算**（`READ_PREFLIGHT_BUDGET_MS`）：超时就用原始 URL 先开读，
+   *    不再让"图床探测"把首屏卡上十秒。
    */
   getRead(id: number | string, opts: { preflight?: boolean } = {}): Promise<ReadPayload> {
-    return this.fetchRead(id).then(async (r) => {
-      if (opts.preflight === false) return r;
-      return (await this.ensureReadableSource(r)) || r;
+    const key = this.readCacheKey(id);
+    const hit = this.readPrefetch.get(key);
+    if (hit && Date.now() - hit.at < READ_PREFETCH_TTL_MS) {
+      this.readPrefetch.delete(key); // 只兑现一次：同一话再进（比如换源后）重新取
+      // 预取失败（网络断了等）不算数：这里重来一次，让调用方拿到真实的错误
+      return hit.promise.catch(() => this.loadRead(id, opts));
+    }
+    return this.loadRead(id, opts);
+  }
+
+  /**
+   * 详情页预取正文（进阅读器秒开）。**失败静默**：预取只是加速，任何错误都留给 `getRead` 时报。
+   * 幂等：同一话同一图源在 TTL 内重复调用只发一次请求。
+   */
+  prefetchRead(id: number | string): void {
+    const key = this.readCacheKey(id);
+    const hit = this.readPrefetch.get(key);
+    if (hit && Date.now() - hit.at < READ_PREFETCH_TTL_MS) return;
+    const promise = this.loadRead(id, {});
+    promise.catch(() => { /* 预取失败不产生 unhandledrejection */ });
+    if (this.readPrefetch.size >= READ_PREFETCH_MAX) {
+      const oldest = [...this.readPrefetch.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (oldest) this.readPrefetch.delete(oldest[0]);
+    }
+    this.readPrefetch.set(key, { at: Date.now(), promise });
+  }
+
+  /** 预取键必须带图源：换源后页 URL 整体不同，串用等于"切了源没生效" */
+  private readCacheKey(id: number | string): string {
+    return String(id) + "@" + String(this.imageShunt) + (this.express ? "E" : "");
+  }
+
+  private async loadRead(id: number | string, opts: { preflight?: boolean }): Promise<ReadPayload> {
+    const r = await this.fetchRead(id);
+    if (opts.preflight === false) return r;
+    const pre = this.ensureReadableSource(r).catch(() => null);
+    // 预检只给有限预算：超时先开读（页级重试 + 自动换源会兜住不可用的图床）
+    let timer = 0;
+    const budget = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), READ_PREFLIGHT_BUDGET_MS) as unknown as number;
     });
+    try {
+      const swapped = await Promise.race([pre, budget]);
+      return swapped || r;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private fetchRead(id: number | string): Promise<ReadPayload> {

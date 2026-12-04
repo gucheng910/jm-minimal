@@ -28,6 +28,7 @@ import { albumCoverUrl } from "../ui/AlbumCard";
 import { useSheetTransition } from "../hooks/useSheetTransition";
 import { albumTags, authorNames, parsePaid, priceOf } from "../core/albumMeta";
 import { actionButtonSpec } from "../core/actionButton";
+import { resolveReadTarget } from "../core/readFlow";
 import { loadHistory } from "../core/history";
 import { bookIdOf, isSeriesWork, visibleChapters } from "../core/series";
 import { chapterLabel } from "../core/offlineMeta";
@@ -349,8 +350,18 @@ export default function AlbumDetail({
     () => loadHistory().find((e) => String(e.bookId) === String(bookIdOf(detail))),
     [detail]
   );
-  /** 读过**当前这一话**才叫继续阅读（详情页是话级页面，见文件头注释） */
-  const resumedThis = Boolean(resume && String(resume.id) === String(detail.id));
+  /**
+   * 「继续阅读」的判据：**点下去真的会接着读的那一话**是不是已经读过。
+   *
+   * 不能只比 `resume.id === detail.id`：连载卡片在库里是按**书 id** 打开的（书级详情），
+   * 那时两个 id 永远不等 —— 明明读到第 12 话，按钮却写"立即阅读"，点下去又确实续到第 12 话。
+   * 判据交给 `resolveReadTarget`（与 startRead 同一份），文案与行为就不可能再走偏。
+   */
+  const resumedThis = useMemo(() => {
+    if (!resume) return false;
+    const target = resolveReadTarget(detail, resume.id);
+    return Boolean(target && String(target.id) === String(resume.id));
+  }, [detail, resume]);
 
   /**
    * 动作区**主按钮**的文案与行为（v3.3 合并「付费提示」之后）——

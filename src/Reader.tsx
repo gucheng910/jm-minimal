@@ -23,6 +23,7 @@ import { pushToast } from "./ui/toast";
 import { deseaOn, makeCanvas, needsUnscramble, pageNameOf, scrambleSliceCount, SEAM_VISIBLE_SCORE, setDeseam } from "./core/scramble";
 import { offloadAvailable, paintScrambled, shutdownScrambleWorker } from "./core/scrambleOffload";
 import { resolveReaderScrollHost, scrollByHost, scrollToTopOf, scrollTopOf } from "./core/scrollHost";
+import { chapterEstimate, pageWindow, ratioPct } from "./core/readerWindow";
 import { NO_SEAM, UI_KEYS } from "./core/constants";
 import { isLowFx } from "./core/lowfx";
 import type { ReadPage } from "./core/types";
@@ -542,6 +543,8 @@ export default function ReaderPanel({
   const pageRatioRef = useRef<Map<number, number>>(new Map());
   /** 本话里已经亮过的页（滚走过又滚回来）：重挂时不再淡入，见 ReaderPageView 的 known */
   const seenPagesRef = useRef<Set<number>>(new Set());
+  /** 最近几页的比例样本：本话估算值取它的中位数（判据见 core/readerWindow 的 chapterEstimate） */
+  const ratioSamplesRef = useRef<number[]>([]);
   /** 当前页检测函数：骨架→内容切换会改变高度，切完要重算一次，避免计数停在旧值 */
   const recomputeRef = useRef<(() => void) | null>(null);
   const recomputeRafRef = useRef(0);
@@ -688,7 +691,11 @@ export default function ReaderPanel({
   }, [stageGen]);
 
   // 换话/换源 = 换了一批图：每页比例表作废（页码会从 1 重新开始，留着就是拿上一话的尺寸撑这一话）
-  useEffect(() => { pageRatioRef.current.clear(); seenPagesRef.current.clear(); }, [stageGen, albumId]);
+  useEffect(() => {
+    pageRatioRef.current.clear();
+    seenPagesRef.current.clear();
+    ratioSamplesRef.current.length = 0;
+  }, [stageGen, albumId]);
 
   const [pageUrls, setPageUrls] = useState<ReadPage[]>(pages);
   // 父组件先以空 pages[] 渲染阅读器（立即进入），后台获取到实际数据后更新 props → 同步到内部状态
@@ -729,7 +736,8 @@ export default function ReaderPanel({
     const low = isLowFx();
     const ahead = low ? WINDOW_AHEAD_LOW : WINDOW_AHEAD;
     const behind = low ? WINDOW_BEHIND_LOW : WINDOW_BEHIND;
-    return [Math.max(0, idx - behind), Math.min(n - 1, idx + ahead)] as [number, number];
+    const w = pageWindow(idx, n, ahead, behind);
+    return [w.from, w.to] as [number, number];
   }, [pageUrls, current]);
 
   useEffect(() => { localStorage.setItem(MODE_KEY, mode); }, [mode]);
@@ -1471,10 +1479,11 @@ export default function ReaderPanel({
 
   /** 记住这一页的真实比例：同话后续页的骨架直接用它（比例没变就什么都不做） */
   function learnRatio(img: HTMLImageElement): void {
-    const w = img.naturalWidth, h = img.naturalHeight;
-    if (!w || !h) return;
-    const pct = Math.round((h / w) * 1000) / 10;
-    if (!(pct > 60 && pct < 400)) return;
+    // ⚠️ 判据必须是「真实比例」而不是「合理估算」：条漫单页可以到 1000%+、横向跨页可以到 50%，
+    //    旧实现在这里用 60%~400% 过滤，把这两类页整页丢掉 → 占位盒退化成 139.5% →
+    //    滚出窗口卸载时高度塌陷、滚动位置被夹回去 → 读者"卡在某一页"（见 core/readerWindow）。
+    const pct = ratioPct(img.naturalWidth, img.naturalHeight);
+    if (pct === null) return;
     // **每页自己的比例**：窗口化之后离屏页会被换成占位盒，占位盒得按"这一页自己的"比例撑高，
     // 否则滚过一页跨页大图/长图时，卸载瞬间高度换个值，下面的内容会"啪"地跳一下
     // （卸载是 React 渲染期发生的，绕过 keepAnchor，没有补偿机会）。
@@ -1483,8 +1492,14 @@ export default function ReaderPanel({
       pageRatioRef.current.set(pageNo, pct);
       seenPagesRef.current.add(pageNo);
     }
-    if (pct === ratioRef.current) return;
-    ratioRef.current = pct;
+    // 本话估算值：常规页直接采用；条漫/跨页这类非常规比例要"连续三页一致"才采纳
+    // （否则一张长图就能把整章占位盒带偏，见 core/readerWindow 的 chapterEstimate）
+    const samples = ratioSamplesRef.current;
+    samples.push(pct);
+    if (samples.length > 6) samples.shift();
+    const est = chapterEstimate(ratioRef.current, samples);
+    if (est === ratioRef.current) return;
+    ratioRef.current = est;
     // 还没就绪的骨架同步换成新比例（跑在 keepAnchor 里，所以不会把读者顶走）。
     // 用 arOf 而不是直接用 pct：已经学过自己比例的那几页不能被本话的估算值覆盖掉。
     rootRef.current?.querySelectorAll<HTMLElement>(".jm-figure:not([data-ready])").forEach((f) => {

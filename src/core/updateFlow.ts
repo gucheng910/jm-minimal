@@ -1,6 +1,6 @@
 import { emit, on } from "./bus";
 import { LOCAL_VERSION } from "./constants";
-import { isSkipped, loadSkipVersion, markCheckedAt, shouldAutoCheck, skipVersion } from "./appVersion";
+import { isSkipped, justUpgraded, loadSkipVersion, markCheckedAt, shouldAutoCheck, skipVersion } from "./appVersion";
 import { iosIpaTarget, nativeUpdate } from "./updateAndroid";
 import { openExternal } from "./openExternal";
 import { isDesktop } from "./dnsClean";
@@ -257,7 +257,8 @@ export const updateFlow = {
    * 失败时阶段回到 idle 且 `error` 被清空 —— **静默失败**（用户要求：检查失败不要打扰）。
    */
   async checkSilently(): Promise<boolean> {
-    if (!shouldAutoCheck(Date.now(), undefined, checkedThisSession)) return false;
+    // `justUpgraded()`：刚装上/刚升级这一次**不受 6 小时节流限制**（见 appVersion.shouldAutoCheck 的注释）
+    if (!shouldAutoCheck(Date.now(), undefined, checkedThisSession, justUpgraded())) return false;
     checkedThisSession = true;
     await updateFlow.check(true);
     return true;

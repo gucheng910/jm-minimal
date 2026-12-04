@@ -15,6 +15,12 @@ export interface AppEvents {
   "jm:goto": string;
   /** 从收藏 / 足迹点开某部漫画（由 home tab 的 ContentView 接收） */
   "jm:openAid": string;
+  /**
+   * 外壳即将做一次"会离开当前列表"的操作（切 tab / 加一层整屏浮层 / 返回键回首页）。
+   * 订阅方（当前 tab 的 ContentView）必须在随后的 `scrollTo(0,0)` 之前把列表位置记下来，
+   * 否则那次程序化滚动会把位置冲成 0 —— 表现为"从别的页面回到列表就在顶部"。
+   */
+  "jm:saveListPos": undefined;
   /** 沉浸模式开关（阅读器 / 离线阅读时隐藏顶栏底栏） */
   "jm:immersive": boolean;
   /** 「去条纹」开关变化（真值在 core/scramble 的模块状态里，阅读器订阅它同步按钮态） */
@@ -29,6 +35,13 @@ export interface AppEvents {
   "jm:lineChanged": undefined;
   /** JCoin 余额变化（购买成功后） */
   "jm:coinChanged": undefined;
+  /**
+   * 外壳请求"从详情/阅读器退回到首页列表"，但**不要刷新、不要回顶**。
+   * 用于底栏「首页」：用户在详情页点它只是想退出，不该顺手把列表换成一批新推荐并滚到顶部
+   * （那会让人以为"列表位置丢了"）。订阅方处理了就置 handled = true；
+   * 外壳据此决定"这次点击只退出"还是"真在列表页，照旧刷新 + 回顶"。
+   */
+  "jm:exitToHome": { handled: boolean };
   /** 底部导航再次点击「首页」：从详情/阅读退回列表并刷新推荐 */
   "jm:refreshHome": undefined;
   /** 请求跳到设置页的 DNS 配置卡 */
@@ -78,6 +91,21 @@ export interface AppEvents {
    * 订阅方是阅读器（Reader）——它据此把 `data-jm-rsb` 挂到 <html> 上并调整自动隐藏时长。
    */
   "jm:readerStyle": undefined;
+  /**
+   * 全局外观刻度被改动（圆角 / 字号 / 疏密 / 强调色）。
+   * 与 jm:detailStyle 同一套做法：真值在 localStorage（core/themeScale.ts），这里只播"变了"。
+   * 订阅方只有设置页那个面板 —— 其余消费者都是 CSS（`data-scale-*` / `data-accent` 挂在 <html> 上），
+   * 不需要任何组件跟着重渲染。
+   */
+  "jm:themeScale": undefined;
+  /**
+   * 请求外壳**重新读一次**深色模式偏好（真值在 localStorage 的 UI_KEYS.theme）。
+   * 目前唯一的触发者是「外观备份导入」：它把 theme 键写回 localStorage，
+   * 但 `dark` 是 App 的 useState，没人通知它就永远停在旧值。
+   * 之所以不直接传布尔值：偏好有"跟随系统"这一档（core/theme.initialDark），
+   * 传值等于把判定逻辑复制到调用方，读一次才是唯一真源。
+   */
+  "jm:theme": undefined;
   /**
    * 更新流程状态变化（v3.16）。detail 不带载荷 —— 与其它层同一条纪律：
    * **真值在 `core/updateFlow` 的模块状态里**，订阅方收到事件后自己去读快照。

@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBackHandler } from "./hooks/useBackHandler";
+import { useRestoreListScroll } from "./hooks/useRestoreListScroll";
+import { forgetListY, rememberListY } from "./core/listScroll";
 import { navTransition } from "./core/viewTransition";
 import { emit, on } from "./core/bus";
 import { client } from "./core/api";
@@ -88,8 +90,10 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
         return hit ? patchScreen(s, hit.id, { snap: next }) : s;
       });
     },
-    isReaderActive: () => modeRef.current === "reader",
-    onReadFail: () => setMode("detail")
+    // 阅读数据取不到 → 退回详情（只在"读者还停在详情/阅读器"时退；已经回列表就别拽回来）
+    onReadFail: () => {
+      if (modeRef.current === "reader" || modeRef.current === "detail") setMode("detail");
+    }
   });
   // 列表已有内容、只是刷新/分页失败时的提示：只 toast，不把整屏顶成错误态
   const staleFail = useCallback((msg: string) => pushToast(msg, "err"), []);
@@ -148,47 +152,67 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     else void home.loadRandom();
   }
 
-  // 记录离开列表（进入详情/周榜）前的滚动位置，返回时恢复，避免找漫翻页丢失
-  const listScrollRef = useRef(0);
   // 离开详情页的序号：每次 exitDetail/exitWeek 递增，进入详情页时同步递增
   // 用于在离开后拦截仍在运行的 getAlbum/getAlbumComments 回调
   const commentReqIdRef = useRef(0);
 
   /**
-   * 保存待恢复的滚动位置。**只存在内存里（临时）**：列表位置是"这一趟浏览的上下文"，
-   * 不是长期数据 —— 退出应用重进首页就该回到顶部，所以不落 localStorage/sessionStorage。
+   * 列表位置的短时抑制窗口：导航本身会引起程序化滚动（`scrollTo(0,0)`），
+   * 那些 scroll 事件不能当成"用户把列表拖到了顶部"记下来。
    */
-  function saveScrollTarget(y: number) {
-    listScrollRef.current = y;
-  }
+  const scrollSaveSuppressUntilRef = useRef(0);
 
   /**
-   * useLayoutEffect: mode 从非 home 切回 home 时，在浏览器绘制前同步恢复滚动。
-   * 列表是异步渲染 + 图片懒加载的，刚切回来时文档可能还不够高，scrollTo 会被浏览器截断到当前最大滚动量；
-   * 因此补两次「如果没到位就再滚一次」（下一帧 + 120ms + 400ms），用户一旦自己滑动就立即放弃，不抢用户的手。
+   * 保存待恢复的滚动位置。**只存在内存里（临时）**：列表位置是"这一趟浏览的上下文"，
+   * 不是长期数据 —— 退出应用重进首页就该回到顶部，所以不落 localStorage/sessionStorage。
+   *
+   * 存在 `core/listScroll` 的模块级 Map 里而不是组件 ref：App 按 tab 条件渲染 ContentView，
+   * 切 tab 就卸载重建，ref 会随卸载归零（真机"部分列表回来在顶部"就是这个原因，见 listScroll.ts）。
    */
-  useLayoutEffect(() => {
-    if (mode !== "home") return;
-    const y = listScrollRef.current; // 只认内存里的临时位置；重启/重进应用就是 0 → 停在顶部
-    if (y <= 0) return;
-    let cancelled = false;
-    const cancel = () => { cancelled = true; };
-    window.addEventListener("touchstart", cancel, { once: true, passive: true });
-    window.addEventListener("wheel", cancel, { once: true, passive: true });
-    const apply = () => { if (!cancelled && Math.abs(window.scrollY - y) > 4) window.scrollTo(0, y); };
-    window.scrollTo(0, y);
-    const raf = requestAnimationFrame(apply);
-    const t1 = window.setTimeout(apply, 120);
-    const t2 = window.setTimeout(apply, 400);
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(raf);
-      window.clearTimeout(t1);
-      window.clearTimeout(t2);
-      window.removeEventListener("touchstart", cancel);
-      window.removeEventListener("wheel", cancel);
+  function saveScrollTarget(y: number) {
+    // 紧跟着的那次程序化滚动（详情页/切 tab 都要回顶）不该覆盖刚记下的真实位置
+    scrollSaveSuppressUntilRef.current = Date.now() + 500;
+    rememberListY(pageMode, y);
+  }
+
+  /** 列表可见时持续记录位置：任何时刻卸载（切 tab）都能接上，不依赖"离开前的那一次调用" */
+  useEffect(() => {
+    if (mode !== "home") return; // 详情/阅读器/周榜的滚动不是列表位置，别污染
+    let raf = 0;
+    const onScroll = () => {
+      if (Date.now() < scrollSaveSuppressUntilRef.current) return;
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        rememberListY(pageMode, window.scrollY);
+      });
     };
-  }, [mode]);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [mode, pageMode]);
+
+  /**
+   * mode 回到 home 时恢复列表位置。
+   *
+   * 不能"滚一次就完事"：列表这时是重新挂载的，首帧文档高度往往还不够（卡片/分页还没出），
+   * `scrollTo` 会被截断；原实现只补到 400ms，真机慢一点就三次全落空 → 停在顶部。
+   * 现在的策略见 hooks/useRestoreListScroll（等高度够了再滚 + 守 8s + 用户一动手就放弃）。
+   */
+  useRestoreListScroll(mode === "home", pageMode);
+
+  /**
+   * 切 tab / 离开列表之前，外壳会先发这个事件（App 的 navTo / 返回键 / 收藏浮层）。
+   * 必须在它随后那次 `scrollTo(0,0)` **之前**把真实位置记下来 —— 否则等 scroll 事件到达时
+   * 读到的已经是 0（"回到列表顶部"的另一半原因）。
+   */
+  useEffect(() => {
+    return on("jm:saveListPos", () => {
+      if (modeRef.current === "home") saveScrollTarget(window.scrollY);
+    });
+  }, []);
 
   /** 清空整条页面栈（离开详情页 / 回首页 / 切到别的 tab 时调用） */
   function clearNav() {
@@ -434,6 +458,27 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     return on("jm:nav", handler);
   }, []);
 
+  /**
+   * 底栏「首页」在**有层的时候**只做一件事：退回首页列表（不刷新、不回顶）。
+   *
+   * 以前 App 的 goHome 无条件 `scrollTo(0,0)` + `jm:refreshHome`，于是"在详情页点底栏首页"
+   * 的结果是：列表被换成一批新的随机推荐、并且停在顶部 —— 看起来和"位置丢失"一模一样。
+   * 位置恢复（core/listScroll）已经记着真实位置，这里只要别去动它。
+   */
+  useEffect(() => {
+    if (pageMode !== "home") return;
+    return on("jm:exitToHome", (st) => {
+      const layered = modeRef.current === "reader" || modeRef.current === "detail" || screensRef.current.length > 0;
+      if (!layered) return; // 真在列表页：交给外壳走"刷新 + 回顶"那条老路
+      st.handled = true;
+      albumRef.current.setRead(null);
+      albumRef.current.set(null);
+      clearNav();
+      albumRef.current.setComments(null);
+      setMode("home");
+    });
+  }, [pageMode]);
+
   useEffect(() => {
     if (pageMode !== "home") return;
     const handler = () => {
@@ -442,6 +487,10 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
       albumRef.current.set(null);
       clearNav();
       albumRef.current.setComments(null);
+      // 列表内容马上换成一批新的随机推荐：旧位置没有意义，而且 setMode("home") 会触发恢复，
+      // 不清掉会把刚刷新的列表又拽回旧位置（见 core/listScroll）
+      forgetListY("home");
+      scrollSaveSuppressUntilRef.current = Date.now() + 500;
       setMode("home");
       window.scrollTo(0, 0); // 两参数形式：WebView < 61 不支持字典签名
       void homeRef.current.loadRandom();
@@ -603,6 +652,9 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     album.set(null);
     clearNav();
     album.setComments(null);
+    // 重试 = 列表内容重来一遍：旧位置作废（理由同 jm:refreshHome）
+    forgetListY("home");
+    scrollSaveSuppressUntilRef.current = Date.now() + 500;
     setMode("home");
     window.scrollTo(0, 0); // 两参数形式：WebView < 61 不支持字典签名
     // 按当前分段重载：在「最新」上重试就不该把列表换成随机推荐
@@ -646,7 +698,7 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
       // 详情页真正渲染出来的这一刻通知外壳：可以把收藏/足迹浮层藏到后面了。
       // 不能在点击瞬间就藏 —— 那 120ms 里详情还没出来，中间会先露一下主页。
       emit("jm:detailOpened");
-      // 新页从顶部开始（列表位置已存进 listScrollRef，返回时恢复）
+      // 新页从顶部开始（列表位置已由 saveScrollTarget 记进 core/listScroll，返回时恢复）
       window.scrollTo(0, 0);
     };
     // 列表 → 详情、搜索结果 → 详情，都走同一套推拉转场（旧页后退、新页从右滑入）。
@@ -758,7 +810,9 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
         onSwitchChapter={(id) => { void album.switchChapter(id); }}
         onBuy={() => { void album.buy(); }}
         onToggleFavorite={() => { void album.toggleFavorite(); }}
-        onRead={() => { album.startRead(); setMode("reader"); }}
+        // startRead 返回 false = 详情明确"付费未购"（已弹提示）：这时**不要**切到阅读器，
+        // 否则会先闪一下空阅读器再被打回来（旧行为）
+        onRead={() => { if (album.startRead()) setMode("reader"); }}
         onCommentChange={album.setCommentText}
         onSubmitComment={() => { void album.submitComment(); }}
         onLoadMoreComments={() => { void album.loadMoreComments(); }}

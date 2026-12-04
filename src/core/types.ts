@@ -83,6 +83,13 @@ export interface ApiEnvelope<T = unknown> {
   code: number;
   data: T;
   msg?: string;
+  /**
+   * 服务端的错误文案字段。**注意：登录类接口用的是 `errorMsg`，不是 `msg`**
+   * （实测 `/login` 401 返回 `{"code":401,"data":[],"errorMsg":"无效的用户名和/或密码!"}`）。
+   * 以前只读 `msg`，于是「密码错误」被吞成光秃秃的 `api error code=401`，
+   * 用户看到的却是"网络连接失败" —— 两个 bug 叠在一起（2026-10-22 用户实测反馈）。
+   */
+  errorMsg?: string;
 }
 
 export interface LoginResult extends MemberInfo {

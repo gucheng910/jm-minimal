@@ -75,6 +75,18 @@ async function main() {
       E2E_PORT: String(Number(PORT) + 9)
     });
 
+    console.log("\n==== 列表位置记忆：三个列表 + 跨 tab 往返（docs/37）====");
+    const listPos = await runNode("harness.mjs", {
+      DRIVER: "driver-listpos.js",
+      E2E_PORT: String(Number(PORT) + 29)
+    });
+
+    console.log("\n==== 底栏首页：有层时只退出、在列表时才刷新（docs/37）====");
+    const homeExit = await runNode("harness.mjs", {
+      DRIVER: "driver-homeexit.js",
+      E2E_PORT: String(Number(PORT) + 30)
+    });
+
     console.log("\n==== 登录态一致性（设置页 vs 详情页）====");
     const auth = await runNode("harness.mjs", {
       DRIVER: "driver-auth.js",
@@ -180,6 +192,43 @@ async function main() {
       E2E_PORT: String(Number(PORT) + 15)
     });
 
+    console.log("\n==== 快速进详情→立刻点阅读：付费未购不许发 comic_read（docs/35 §1）====");
+    const paidFast = await runNode("harness.mjs", {
+      DRIVER: "driver-paidfast.js",
+      TEST_URL: URL_ + (URL_.includes("?") ? "&" : "?") + "e2epaid=1",
+      E2E_PORT: String(Number(PORT) + 21)
+    });
+
+    console.log("\n==== 空正文不许谎报付费（第一次空、重试后正常）（docs/35 §1）====");
+    const emptyRead = await runNode("harness.mjs", {
+      DRIVER: "driver-emptyread.js",
+      E2E_PORT: String(Number(PORT) + 22)
+    });
+
+    console.log("\n==== 超长页（条漫 800%）向下滚：占位盒不许塌、页码不许跳（docs/35 §2）====");
+    const tallPage = await runNode("harness.mjs", {
+      DRIVER: "driver-tallpage.js",
+      E2E_PORT: String(Number(PORT) + 23)
+    });
+
+    console.log("\n==== 详情页预取正文：点阅读不再多发请求（docs/35 §3）====");
+    const readInit = await runNode("harness.mjs", {
+      DRIVER: "driver-readinit.js",
+      E2E_PORT: String(Number(PORT) + 24)
+    });
+
+    console.log("\n==== 书级详情点阅读：落到具体一话（不许拿书 id 取正文）（docs/36）====");
+    const bookRead = await runNode("harness.mjs", {
+      DRIVER: "driver-bookread.js",
+      E2E_PORT: String(Number(PORT) + 25)
+    });
+
+    console.log("\n==== 连载点阅读不等书级补全（话级回包一到就开读）（docs/36）====");
+    const chapterReady = await runNode("harness.mjs", {
+      DRIVER: "driver-chapterready.js",
+      E2E_PORT: String(Number(PORT) + 26)
+    });
+
     let ptrCode = 0;
     if (!process.env.E2E_SKIP_PTR) {
       console.log("\n==== 下拉刷新（CDP 原生触摸）====");
@@ -189,8 +238,8 @@ async function main() {
         TEST_URL: URL_ + (URL_.includes("?") ? "&" : "?") + "jmprewarm=0"
       });
     }
-    if (nav || srloop || entry || rapid || scrollleak || auth || cache || hist || reader || win || winNoWorker || prewarm || cover || coverNoWorker || paid || loading || chromeDrv || forms || upd || updDesk || ptrCode) process.exitCode = 1;
-    console.log("\n结果: 导航回归 " + (nav ? "✗" : "✓") + "，搜索层列表不溢出 " + (srloop ? "✗" : "✓") + "，详情转场一致性/连点 " + (entry ? "✗" : "✓") + "，手快不硬跳 " + (rapid ? "✗" : "✓") + "，列表位置记忆 " + (scrollleak ? "✗" : "✓") + "，登录态一致性 " + (auth ? "✗" : "✓") + "，缓存/离线详情 " + (cache ? "✗" : "✓") + "，连载/足迹 " + (hist ? "✗" : "✓") + "，阅读器弹窗 " + (reader ? "✗" : "✓") + "，阅读器窗口化 " + (win ? "✗" : "✓") + "，窗口化降级 " + (winNoWorker ? "✗" : "✓") + "，门上预取 " + (prewarm ? "✗" : "✓") + "，封面降采样 " + (cover ? "✗" : "✓") + "，封面降级 " + (coverNoWorker ? "✗" : "✓") + "，付费购买 " + (paid ? "✗" : "✓") + "，加载态骨架 " + (loading ? "✗" : "✓") + "，壳层单元/编辑页 " + (chromeDrv ? "✗" : "✓") + "，详情+列表形态 " + (forms ? "✗" : "✓") + "，更新提示/日志 " + (upd ? "✗" : "✓") + "，更新提示·桌面 " + (updDesk ? "✗" : "✓") + "，下拉刷新 " + (ptrCode ? "✗" : "✓"));
+    if (nav || srloop || entry || rapid || scrollleak || auth || cache || hist || reader || win || winNoWorker || prewarm || cover || coverNoWorker || paid || loading || chromeDrv || forms || upd || updDesk || ptrCode || paidFast || emptyRead || tallPage || readInit || bookRead || chapterReady || listPos || homeExit) process.exitCode = 1;
+    console.log("\n结果: 导航回归 " + (nav ? "✗" : "✓") + "，搜索层列表不溢出 " + (srloop ? "✗" : "✓") + "，详情转场一致性/连点 " + (entry ? "✗" : "✓") + "，手快不硬跳 " + (rapid ? "✗" : "✓") + "，列表位置记忆 " + (scrollleak ? "✗" : "✓") + "，登录态一致性 " + (auth ? "✗" : "✓") + "，缓存/离线详情 " + (cache ? "✗" : "✓") + "，连载/足迹 " + (hist ? "✗" : "✓") + "，阅读器弹窗 " + (reader ? "✗" : "✓") + "，阅读器窗口化 " + (win ? "✗" : "✓") + "，窗口化降级 " + (winNoWorker ? "✗" : "✓") + "，门上预取 " + (prewarm ? "✗" : "✓") + "，封面降采样 " + (cover ? "✗" : "✓") + "，封面降级 " + (coverNoWorker ? "✗" : "✓") + "，付费购买 " + (paid ? "✗" : "✓") + "，加载态骨架 " + (loading ? "✗" : "✓") + "，壳层单元/编辑页 " + (chromeDrv ? "✗" : "✓") + "，详情+列表形态 " + (forms ? "✗" : "✓") + "，更新提示/日志 " + (upd ? "✗" : "✓") + "，更新提示·桌面 " + (updDesk ? "✗" : "✓") + "，付费快速进入 " + (paidFast ? "✗" : "✓") + "，空正文重试 " + (emptyRead ? "✗" : "✓") + "，超长页不卡页 " + (tallPage ? "✗" : "✓") + "，正文预取 " + (readInit ? "✗" : "✓") + "，书级详情续读 " + (bookRead ? "✗" : "✓") + "，话级一到即开读 " + (chapterReady ? "✗" : "✓") + "，三列表位置/跨 tab " + (listPos ? "✗" : "✓") + "，底栏首页退出 " + (homeExit ? "✗" : "✓") + "，下拉刷新 " + (ptrCode ? "✗" : "✓"));
   } finally {
     if (server) { try { server.kill(); } catch (e) { /* 忽略 */ } }
   }

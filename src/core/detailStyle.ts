@@ -165,7 +165,11 @@ export const STYLE_RANGE: Record<NumericStyleKey, { min: number; max: number; st
 
 export const DEFAULT_DETAIL_STYLE: DetailStyleConfig = {
   version: 3,
-  cover: 104,
+  /* v3.18：104 → 120。封面从 104×139 加到 120×160 是改版规范 §2.2 的要求，
+     而"默认值必须等于 CSS 里的实际值"是这一层的红线 —— CSS 改成 120 而这里留 104，
+     就会出现"配置说 104、页面画 120"（滑块与渲染不一致）。
+     ⚠️ 改这里要同步改 detailStyle.test.ts 里钉住 104 的断言。 */
+  cover: 120,
   title: 16,
   desc: 2,
   descAll: false,
@@ -341,7 +345,9 @@ export const DETAIL_STYLE_META: StyleControl[] = [
 // ────────────────────────────────────────────────
 /** v1 的档位字符串 → v2 数值（等于当年那几档的实际像素/行数）。只有这三个键有历史档位值 */
 const LEGACY_NUM: Partial<Record<NumericStyleKey, Record<string, number>>> = {
-  cover: { s: 80, m: 104, l: 140 },
+  /* v1 的"中"档当年就是默认值 —— 默认值从 104 提到 120 后，这张迁移表跟着改，
+     否则老存档（选过"中"）会被迁移成"比默认小"的封面，无端变样。 */
+  cover: { s: 80, m: 120, l: 140 },
   title: { s: 14, m: 16, l: 19 },
   desc: { "2": 2, "3": 3, "4": 4 }
 };
@@ -499,7 +505,8 @@ export function detailStyleAttrs(cfg: DetailStyleConfig): Record<string, string>
   return out;
 }
 
-/** 封面盒的内联样式（3:4 等比：高 = 宽 × 4/3 取整，与 v1 三档的 104×139 / 80×107 / 140×187 同一算法） */
+/** 封面盒的内联样式（3:4 等比：高 = 宽 × 4/3 取整，与 v1 三档的 104×139 / 80×107 / 140×187 同一算法）*/
+/* v3.18：默认档 120 → 高 160，与 index.css 的 .d-cover-box 逐像素一致（120/160） */
 export function coverBoxStyle(cfg: DetailStyleConfig): CSSProperties | undefined {
   if (isDetailStyleKeyDefault(cfg, "cover")) return undefined;
   return { width: cfg.cover, height: Math.round(cfg.cover * 4 / 3) };

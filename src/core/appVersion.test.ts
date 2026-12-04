@@ -12,6 +12,7 @@ import {
   changelogDecision,
   hasPriorUsage,
   isSkipped,
+  justUpgraded,
   loadLastCheckAt,
   loadSkipVersion,
   loadVersionSeen,
@@ -129,6 +130,19 @@ describe("静默检查的节流", () => {
     expect(shouldAutoCheck(now, now - UPDATE_AUTOCHECK_GAP_MS, false)).toBe(true);
   });
 
+  /**
+   * 2.3.2 用户实测反馈："更新到 2.3.1 之后检测不到 2.3.2"。
+   * 根因是装上新版本那次启动已经查过并记了时间，而下一个版本往往几小时后才发出来 ——
+   * 6 小时窗口内的每次启动都被节流挡掉。所以「刚升级完这一次」必须放行。
+   */
+  it("刚升级完这一次不受 6 小时节流限制（但仍受'本次会话只查一次'约束）", () => {
+    const now = 10 * UPDATE_AUTOCHECK_GAP_MS;
+    const justChecked = now - 1000; // 1 秒前才查过（正是"装完新版本启动查了一次"的情形）
+    expect(shouldAutoCheck(now, justChecked, false)).toBe(false);            // 平时：节流挡掉
+    expect(shouldAutoCheck(now, justChecked, false, true)).toBe(true);       // 刚升级：放行
+    expect(shouldAutoCheck(now, justChecked, true, true)).toBe(false);       // 同一次会话仍只查一次
+  });
+
   it("时间戳往返：写了读得回来；坏值当 0（= 从没查过）", () => {
     markCheckedAt(777);
     expect(loadLastCheckAt()).toBe(777);
@@ -136,5 +150,22 @@ describe("静默检查的节流", () => {
     expect(loadLastCheckAt()).toBe(0);
     localStorage.setItem(UI_KEYS.updateCheckedAt, "-5");
     expect(loadLastCheckAt()).toBe(0);
+  });
+});
+
+describe("justUpgraded：这次启动是不是刚装/刚升级", () => {
+  it("没有 seen 记录（全新安装）→ true", () => {
+    localStorage.removeItem(UI_KEYS.versionSeen);
+    expect(justUpgraded("2.3.2")).toBe(true);
+  });
+
+  it("seen 就是当前版本 → false（正常重复启动，照常节流）", () => {
+    markVersionSeen("2.3.2");
+    expect(justUpgraded("2.3.2")).toBe(false);
+  });
+
+  it("seen 是旧版本 → true（刚升级上来，必须查一次）", () => {
+    markVersionSeen("2.3.1");
+    expect(justUpgraded("2.3.2")).toBe(true);
   });
 });

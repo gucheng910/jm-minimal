@@ -187,9 +187,31 @@ export function markCheckedAt(now = Date.now()): void {
 export function shouldAutoCheck(
   now = Date.now(),
   lastCheckAt = loadLastCheckAt(),
-  alreadyCheckedThisSession = false
+  alreadyCheckedThisSession = false,
+  upgradedJustNow = false
 ): boolean {
   if (alreadyCheckedThisSession) return false;
+  /**
+   * 刚升级完这一次：**不受 6 小时节流限制**，必须查一次。
+   *
+   * 为什么（2026-10-22 用户实测反馈"更新到 2.3.1 后检测不到 2.3.2"）：
+   * 装上新版本后第一次启动就静默查过一次并记了时间，而下一个版本往往**几小时后**才发出来
+   * （2.3.2 就是 2.3.1 发布后约 1 小时发的）。于是这 6 小时内每次启动都被节流挡掉，
+   * 用户看到的就是"自动检测坏了"。
+   * 但升级后的第一次启动恰恰是最该检查的时刻（装完就走的用户很多）。
+   */
+  if (upgradedJustNow) return true;
   if (lastCheckAt <= 0) return true;
   return now - lastCheckAt >= UPDATE_AUTOCHECK_GAP_MS;
+}
+
+/**
+ * 这次启动是不是"刚升级完"（= 上次看到的版本号与当前不同）。
+ *
+ * 注意与更新日志的三态区分：全新安装（`version.seen` 根本没写过）也算"刚装完"，
+ * 这里同样返回 true —— 首次启动本来就该查一次（`lastCheckAt` 为 0 时也会查，这里是让语义显式）。
+ */
+export function justUpgraded(version = LOCAL_VERSION, seen = loadVersionSeen()): boolean {
+  if (!seen) return true; // 全新安装
+  return String(seen.version || "") !== String(version || "");
 }

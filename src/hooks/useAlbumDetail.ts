@@ -3,9 +3,11 @@
 import { useCallback, useRef, useState } from "react";
 import { client } from "../core/api";
 import { emit } from "../core/bus";
-import { authorNames } from "../core/albumMeta";
+import { authorNames, parsePaid } from "../core/albumMeta";
+import { PAID_READ_NOTICE, emptyReadVerdict, prefetchReadId, resolveReadTarget } from "../core/readFlow";
 import { bookIdOf, isSeriesWork, mergeBookMeta } from "../core/series";
-import { saveHistory } from "../core/history";
+import { chapterLabel } from "../core/offlineMeta";
+import { loadHistory, saveHistory } from "../core/history";
 import { pushToast } from "../ui/toast";
 import type { AlbumDetail, ForumComment, ForumPayload, ReadPayload } from "../core/types";
 
@@ -32,12 +34,34 @@ export function mergeCommentPage(prev: ForumPayload | null, next: ForumPayload):
   return { ...next, list };
 }
 
+/**
+ * 进阅读器时最多等"详情落地"多久（ms）。
+ * 详情决定"能不能读"（付费未购），但它不该把阅读按钮卡死：等不到就按未知处理，
+ * 由 `emptyReadVerdict` 给出不看付费的如实提示。
+ */
+const DETAIL_WAIT_MS = 4000;
+/** 正文空/失败后的重试间隔（瞬时故障：刚登录完、图源抽风、请求发在 init 之前） */
+const READ_RETRY_DELAY_MS = 450;
+
+/**
+ * 这本书上次读到哪一话（足迹按「书」合并，一本书只有一条）。
+ *
+ * 书级详情（库里按书 id 打开的连载卡片）不点话数时，就靠它决定"接着读"还是"第 1 话"；
+ * 预取也用它，保证预取的那一话和点阅读时要读的那一话**是同一次请求**（否则秒开失效）。
+ */
+function resumeChapterIdOf(detail: AlbumDetail | null): string | undefined {
+  if (!detail || detail.id === undefined || detail.id === null) return undefined;
+  const bookId = bookIdOf(detail) || String(detail.id);
+  return loadHistory().find((e) => String(e.bookId) === bookId)?.id;
+}
+
 export interface AlbumDetailOptions {
   /** 详情数据变化（ContentView 用它同步搜索层背后的父详情） */
   onDetailChanged?: (next: AlbumDetail | null) => void;
-  /** 阅读器是否仍在前台（决定加载失败时要不要切回详情） */
-  isReaderActive?: () => boolean;
-  /** 阅读数据加载失败（切回详情页） */
+  /**
+   * 阅读数据加载失败（切回详情页）。
+   * 调用方自己判断"用户是否还在这一屏"：阅读器可能已经被用户关掉了。
+   */
   onReadFail?: () => void;
 }
 
@@ -74,8 +98,11 @@ export interface AlbumDetailApi {
   /** 阅读器内换话后同步"当前话"：只改本地快照，不打网络（见实现处说明） */
   setCurrentChapter: (id: number | string, name?: string) => void;
   submitComment: () => Promise<void>;
-  /** 立即阅读：先空数据切页，后台再拉图片列表 */
-  startRead: () => void;
+  /**
+   * 立即阅读：先空数据切页，后台再拉图片列表。
+   * @returns `false` = 这一下**不要**切到阅读器（详情已明确"付费未购"，旧实现会先切过去再弹错）
+   */
+  startRead: () => boolean;
 }
 
 export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
@@ -89,8 +116,22 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
   const [commentsPage, setCommentsPage] = useState(1);
   const [commentsLoadingMore, setCommentsLoadingMore] = useState(false);
   const reqIdRef = useRef(0);
+  /**
+   * 详情的**同步**镜像。只在 `applyDetail` 里写（不再在渲染期赋值）：
+   * 渲染期赋值会把"上一次提交的 state"写回去，而 `startRead` 需要在 `await` 之后
+   * 立刻读到刚落地的那一份（判付费），等不到下一次渲染。
+   */
   const detailRef = useRef<AlbumDetail | null>(null);
-  detailRef.current = detail;
+  /**
+   * 当前话「详情落地」的 promise。
+   *
+   * 为什么需要：`startRead` 取正文前要判"是否付费未购"，而那个判据（price / purchased）
+   * **只在完整详情里**，列表带来的乐观快照没有。旧实现不等详情就发 `/comic_read`，
+   * 付费未购的作品服务端回 200 + 空 images，于是被一律说成"该内容需先购买后才能阅读"。
+   */
+  const detailTaskRef = useRef<{ id: string; promise: Promise<void> } | null>(null);
+  /** 正文预取定时器（详情落地后稍等一拍再发，用户立刻跳走就不浪费这次请求） */
+  const prefetchTimerRef = useRef(0);
   const optsRef = useRef(opts);
   optsRef.current = opts;
   const commentsRef = useRef<ForumPayload | null>(null);
@@ -103,6 +144,13 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
   }, []);
 
   const applyDetail = useCallback((next: AlbumDetail | null) => {
+    /**
+     * **同步**写 ref：`startRead` 在 `await` 详情之后要立刻判"是否付费未购"，
+     * 而 React 的 setState 要等下一次渲染才更新 `detailRef` 的渲染期赋值 ——
+     * 只在渲染期同步的话，这里读到的是**上一份快照**（列表快照没有 price/purchased），
+     * 于是付费判定永远为假（真机 bug 的复现条件之一）。
+     */
+    detailRef.current = next;
     setDetailState(next);
     optsRef.current.onDetailChanged?.(next);
   }, []);
@@ -125,29 +173,64 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
     applyDetail(snapshot);
     applyFirstPage(null);
     setError("");
+    // 换了作品：上一部作品的"详情已落地"与预取都不再有效
+    detailTaskRef.current = null;
+    if (prefetchTimerRef.current) { window.clearTimeout(prefetchTimerRef.current); prefetchTimerRef.current = 0; }
     return reqId;
   }, [applyDetail, applyFirstPage]);
 
   /**
+   * 详情落地后**预取正文**（进阅读器秒开）。
+   *
+   * 为什么延迟 600ms：详情页停留时间通常远超这个数；而"点开一看就走"的浏览不该白花一次
+   * `/comic_read`（那是这一话的完整页列表 + 图源签名）。付费未购不预取；连载的**书级**
+   * 详情预取"点阅读会读的那一话"（见 core/readFlow 的 prefetchReadId）。
+   */
+  const schedulePrefetch = useCallback(() => {
+    if (prefetchTimerRef.current) window.clearTimeout(prefetchTimerRef.current);
+    prefetchTimerRef.current = window.setTimeout(() => {
+      prefetchTimerRef.current = 0;
+      const d = detailRef.current;
+      if (!d) return;
+      const id = prefetchReadId(d, resumeChapterIdOf(d));
+      if (id) client.prefetchRead(id);
+    }, 600);
+  }, []);
+
+  /**
    * 拉详情（连载分两步）：先渲染话级回包（快），再用书级回包补作者/简介/标签/目录。
    * 实测话级 payload 的 author 为空数组、description 为空串，直接用会显示空作者。
+   *
+   * **书级补全不 await**：它只补装饰性字段（作者/简介/标签/目录），付费判据（price / purchased）
+   * 和正文都不需要它。早先它被 await 在返回前，于是 `waitDetail` 要等**两次 RTT** 才敢放行 ——
+   * 这是连载点「立即阅读」比单本慢半拍的根因（见 docs/36）。
+   *
+   * 补全回来时按**当前快照**合并，且只在"当前还停在这一话"时合并：用户可能已经点阅读
+   * 落到某一话（书级详情会改快照的 id），那时既不能把 id 改回书、也不能丢掉书级作者/简介。
    */
   const fetchDetail = useCallback(async (id: number | string, reqId: number): Promise<void> => {
     const d = await client.getAlbum(id).catch(() => null);
     if (reqIdRef.current !== reqId || !d) return;
     applyDetail(d);
+    // 话级一回就预取正文：连载不必等书级补全那一个 RTT（prefetchReadId 自己会判付费/目标话）
+    schedulePrefetch();
     const bookId = bookIdOf(d);
     if (bookId === String(d.id)) return;
-    const book = await client.getAlbum(bookId).catch(() => null);
-    if (reqIdRef.current !== reqId || !book) return;
-    applyDetail(mergeBookMeta(d, book));
-  }, [applyDetail]);
+    void client.getAlbum(bookId).catch(() => null).then((book) => {
+      const cur = detailRef.current;
+      if (!book || reqIdRef.current !== reqId) return;
+      if (!cur || String(cur.id) !== String(d.id)) return; // 已经落到别的话：不覆盖
+      applyDetail(mergeBookMeta(cur, book));
+    });
+  }, [applyDetail, schedulePrefetch]);
 
   const load = useCallback(async (id: number | string, reqId = reqIdRef.current) => {
     try { if (!client.apiBase) await client.init(); } catch { /* 静默：详情页仍可用摘要数据 */ }
+    const detailTask = fetchDetail(id, reqId);
+    detailTaskRef.current = { id: String(id), promise: detailTask };
     const [c] = await Promise.allSettled([
       client.getAlbumComments(id, 1).catch(() => null),
-      fetchDetail(id, reqId)
+      detailTask
     ]);
     if (reqIdRef.current !== reqId) return; // 已离开/已切章
     if (c.status === "fulfilled" && c.value) applyFirstPage(c.value);
@@ -157,6 +240,8 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
     reqIdRef.current++;
     setBusy(false);
     setError("");
+    detailTaskRef.current = null;
+    if (prefetchTimerRef.current) { window.clearTimeout(prefetchTimerRef.current); prefetchTimerRef.current = 0; }
   }, []);
 
   /**
@@ -226,9 +311,11 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
     // 走 run()：切话期间 busy=true —— 详情页的「选择话数」会显示转圈并不可操作
     // （弱网下原来的切话没有任何反馈，看起来像"点了没反应"）
     await run(async () => {
+      const detailTask = fetchDetail(id, reqId);
+      detailTaskRef.current = { id: String(id), promise: detailTask };
       const [c] = await Promise.allSettled([
         client.getAlbumComments(id, 1).catch(() => null),
-        fetchDetail(id, reqId)
+        detailTask
       ]);
       if (reqIdRef.current !== reqId) return; // 离开详情后忽略过期回包
       if (c.status === "fulfilled" && c.value) applyFirstPage(c.value);
@@ -303,20 +390,83 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
     }
   }, [commentText, run, loadComments]);
 
-  const startRead = useCallback(() => {
+  /**
+   * 取正文前等"当前话的详情"落地（最多 `DETAIL_WAIT_MS`）。
+   *
+   * 只在**同一话**的详情正在路上时才等：换话/换作品时 task 的 id 对不上，直接放行
+   * （那种情况下详情本来就要重新拉，不能把阅读按钮卡住）。
+   */
+  const waitDetail = useCallback(async (id: number | string): Promise<void> => {
+    const task = detailTaskRef.current;
+    if (!task || task.id !== String(id)) return;
+    let timer = 0;
+    try {
+      await Promise.race([
+        task.promise,
+        new Promise<void>((resolve) => { timer = window.setTimeout(resolve, DETAIL_WAIT_MS); })
+      ]);
+    } finally {
+      if (timer) window.clearTimeout(timer);
+    }
+  }, []);
+
+  /**
+   * 立即阅读。
+   *
+   * 三条与真机 bug 直接相关的约束（见 core/readFlow 的文件头）：
+   *  ① **付费未购不进阅读器**：详情已经明确"要付费"时根本不切屏（返回 false），
+   *     旧实现是先切进阅读器、再拿服务端的空 images 弹一句"该内容需先购买后才能阅读" ——
+   *     用户看到的是"点阅读被骂了一句"，而按钮本来应该是"购买"。
+   *  ② **等详情落地再取正文**：冷启动时详情还在路上，列表快照没有 price/purchased，
+   *     不等就会对"付费未购"的作品发 `/comic_read`（200 + 空 images），然后误报付费。
+   *  ③ **空正文 ≠ 付费**：只有详情明确付费未购才算付费（`emptyReadVerdict`），
+   *     其余如实说"正文暂时没取到，请重试"，并且先重试一次（瞬时故障不该把人踢出阅读器）。
+   *  ④ **书级详情先落到一话**：连载卡片按书 id 打开时，id 不是任何一话（见下面的 ②）。
+   */
+  const startRead = useCallback((): boolean => {
     const cur = detailRef.current;
-    if (!cur) return;
-    const albumId = cur.id;
+    if (!cur) return false;
+    // ① 详情已到手且"付费未购"：不切屏、不请求，直接如实告知
+    if (parsePaid(cur)) {
+      pushToast(PAID_READ_NOTICE, "err");
+      return false;
+    }
+    /**
+     * ② 落到**具体一话**。
+     *
+     * 书级详情（连载卡片按书 id 打开）的 id 不是任何一话，`/comic_read?id=<书 id>`
+     * 服务端只会回空 images —— 旧实现把这一格说成"正文暂时没取到"，用户看到的是
+     * "这本书点了阅读没反应"。判据（接着上次读到的那话 / 否则第 1 话）在 core/readFlow。
+     */
+    // 马上要取正文了：撤掉预取定时器，否则 600ms 后它会为同一话再发一次请求
+    if (prefetchTimerRef.current) { window.clearTimeout(prefetchTimerRef.current); prefetchTimerRef.current = 0; }
+    const target = resolveReadTarget(cur, resumeChapterIdOf(cur));
+    if (!target) return false;
+    const albumId = target.id;
+    const chapter = target.chapter || cur.series?.find((s) => String(s.id) === String(albumId)) || null;
+    const chapterName = chapterLabel(chapter);
+    const bookName = String(cur.book_name || cur.name || "");
+    /**
+     * 书级详情顺手把快照落到这一话：阅读器标题、退出后的详情页、目录的"在读"标记
+     * 都读这份快照，不落的话三者会一起停在"书"上（与 `setCurrentChapter` 同一个手法：
+     * 只改本地，不打网络 —— 这一话的正文马上就要取了）。
+     *
+     * 标题拼成「书名-第N话」：话级 `/album` 回包本来就是这个形状，用户从目录里点进来看到的也是它。
+     */
+    const title = [bookName, chapterName].filter(Boolean).join("-");
+    const view = target.picked
+      ? ({ ...cur, id: albumId, name: title || chapterName || cur.name, book_name: cur.book_name || bookName } as unknown as AlbumDetail)
+      : cur;
+    if (target.picked) applyDetail(view);
     // 立即保存阅读记录（从乐观数据提取，不依赖完整详情）；连载按「书」合并成一条
-    const chapter = cur.series?.find((s) => String(s.id) === String(albumId));
     saveHistory({
       id: String(albumId),
       bookId: bookIdOf(cur) || String(albumId),
-      name: cur.book_name || cur.name || "",
+      name: bookName,
       author: authorNames(cur).join("/"),
       adddate: cur.addtime as string | number | undefined,
       description: cur.description || undefined,
-      chapterName: chapter?.name || (chapter?.sort ? "第" + chapter.sort + "话" : undefined),
+      chapterName: chapterName || undefined,
       sort: chapter?.sort,
       chapters: isSeriesWork(cur) ? cur.series!.length : undefined,
       lastReadAt: Date.now()
@@ -324,22 +474,41 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
     // 瞬间进入阅读器：用空 pages[] 渲染（会立即显示工具栏 + Loading）
     setRead({ id: albumId, images: [] });
     void (async () => {
-      try {
-        const r = await client.getRead(albumId);
-        if (!r || !r.images || r.images.length === 0) {
-          pushToast("该内容需先购买后才能阅读", "err");
-          setRead(null);
-          if (optsRef.current.isReaderActive?.()) optsRef.current.onReadFail?.();
-          return;
-        }
-        setRead(r);
-      } catch (err) {
-        pushToast("阅读数据加载失败：" + String(err).slice(0, 80), "err");
+      const bail = (message: string) => {
+        // 用户已经离开这一话（返回列表 / 换了一部）：不要弹提示，也不要把人拽回详情页
+        if (String(detailRef.current?.id ?? "") !== String(albumId)) return;
+        pushToast(message, "err");
         setRead(null);
-        if (optsRef.current.isReaderActive?.()) optsRef.current.onReadFail?.();
+        optsRef.current.onReadFail?.();
+      };
+      // 线路必须就绪：冷启动时用户可能比 init 还快（旧实现会直接抛「API base 未初始化」）
+      if (!client.apiBase) {
+        try { await client.init(); } catch { /* 取正文时会拿到真实错误 */ }
       }
+      // ② 等详情落地：付费判据只在完整详情里
+      await waitDetail(albumId);
+      const d = detailRef.current;
+      const same = d && String(d.id) === String(albumId) ? d : null;
+      if (same && parsePaid(same)) { bail(PAID_READ_NOTICE); return; }
+
+      // ③ 取正文（空结果/网络错误各给一次机会）
+      let payload: ReadPayload | null = null;
+      let lastError = "";
+      for (let attempt = 0; attempt < 2 && !payload; attempt++) {
+        try {
+          const r = await client.getRead(albumId);
+          if (r && Array.isArray(r.images) && r.images.length > 0) payload = r;
+        } catch (err) {
+          lastError = String(err);
+        }
+        if (!payload && attempt === 0) await new Promise((res) => window.setTimeout(res, READ_RETRY_DELAY_MS));
+      }
+      if (payload) { setRead(payload); return; }
+      if (lastError) { bail("阅读数据加载失败：" + lastError.replace(/^Error: /, "").slice(0, 80)); return; }
+      bail(emptyReadVerdict(same).message);
     })();
-  }, []);
+    return true;
+  }, [waitDetail, applyDetail]);
 
   return {
     detail, read, comments, commentsTotal, commentsHasMore, commentsLoadingMore,

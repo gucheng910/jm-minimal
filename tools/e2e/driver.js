@@ -677,7 +677,8 @@
   await sleep(300);
   const afterReset = JSON.parse(localStorage.getItem("jmclient.detailStyle.v1") || "{}");
   log.push({ step: "detail-style-reset-one", savedCover: afterReset.cover, resetBtns: qa(".ed-inspector .dl-reset").length });
-  if ((afterReset.cover ?? 104) !== 104) throw new Error("单项复位没有把封面收回默认：" + JSON.stringify(afterReset));
+  // v3.18：封面默认值 104 → 120（改版规范 §2.2，CSS 的 .d-cover-box 同步改成 120×160）
+  if ((afterReset.cover ?? 120) !== 120) throw new Error("单项复位没有把封面收回默认：" + JSON.stringify(afterReset));
   if (qa(".ed-inspector .dl-reset").length) throw new Error("全部回默认后单项复位按钮还留着");
   q(".ed-back").click();
   await sleep(700);
