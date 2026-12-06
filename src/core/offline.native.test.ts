@@ -18,6 +18,8 @@ const memFs = new Map<string, Blob_>();
 const memDirs = new Set<string>();
 /** 走原生下载（Filesystem.downloadFile）的 URL —— 用来断言"fetch 被 CORS 挡住时确实换了条路" */
 const nativeDownloads: string[] = [];
+/** 原生下载写进去的字节（默认是 `IMG:<url>` 文本；嗅探用例改成真实图片魔数） */
+let nativeBytes: Uint8Array | null = null;
 
 const norm = (p: string) => p.replace(/\/+/g, "/").replace(/\/$/, "");
 
@@ -110,8 +112,22 @@ vi.mock("@capacitor/filesystem", async (importOriginal) => {
         const n = norm(path);
         const d = dirOf(n);
         if (d && !memDirs.has(d)) throw new Error("Directory does not exist: " + d); // downloadFile 不会建目录
-        memFs.set(n, { data: btoa(imgBody(String(url))), enc: "b64" });
+        const raw = nativeBytes ? String.fromCharCode(...Array.from(nativeBytes)) : imgBody(String(url));
+        memFs.set(n, { data: btoa(raw), enc: "b64" });
         return { path: n };
+      },
+      async deleteFile({ path }: { path: string }) {
+        const n = norm(path);
+        if (!memFs.has(n)) throw new Error("File does not exist: " + n);
+        memFs.delete(n);
+      },
+      async rename({ from, to }: { from: string; to: string }) {
+        const a = norm(from);
+        const b = norm(to);
+        const v = memFs.get(a);
+        if (!v) throw new Error("File does not exist: " + a);
+        memFs.delete(a);
+        memFs.set(b, v);
       },
       async rmdir({ path }: { path: string }) {
         const n = norm(path);
@@ -165,6 +181,7 @@ function resetFs() {
   memFs.clear();
   memDirs.clear();
   nativeDownloads.length = 0;
+  nativeBytes = null;
 }
 
 /** 一个"图"的内容：把 URL 编进去，便于断言"写进去的确实是这一页的字节" */
@@ -410,6 +427,72 @@ describe.each(["native", "cache"] as const)("离线后端行为一致性（%s）
     expect((await m.scanCachedChapters()).get("900021")).toEqual({ pages: 1, cover: true });
     // 已经有封面 = 不再重复下载（缓存中心每次打开都会调一遍）
     expect(await m.ensureCovers([{ id: "900021", cover }])).toBe(0);
+  });
+
+  it("封面：地址没有后缀时按字节命名，不会落成 cover.bin", async () => {
+    if (backend !== "native") return;
+    // 图床的封面地址常常是 `.../media/albums/xxx`（不带扩展名）。旧代码按 URL 猜后缀，
+    // 落成 cover.bin → WebView 按扩展名发 octet-stream → <img> 表现成"不显示"。
+    nativeBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+    const m = await mod();
+    await m.cachePage("900040", PAGE_URLS[0]);
+    expect(await m.cacheCover("900040", "https://img.test/covers/900040")).toBe(true);
+    const covers = [...memFs.keys()].filter((k) => k.includes("900040") && /\/cover\b/.test(k));
+    expect(covers.map((k) => k.split("/").pop())).toEqual(["cover.jpg"]);
+    // 调用方手里没有地址（老任务）也要能读到 —— 这是缓存中心最常见的调用形态
+    expect(await m.cachedCoverUrl("900040", "")).not.toBe("");
+  });
+
+  it("封面：URL 后缀与真实格式不符时以字节为准，且不留旧文件", async () => {
+    if (backend !== "native") return;
+    // 后缀写着 .jpg，字节其实是 PNG：文件名跟着字节走，不能跟着后缀走
+    nativeBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    // 页图能下，封面域名不给跨域头 → 走原生下载，字节由 nativeBytes 给
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url).includes("/cover")) throw new TypeError("Failed to fetch");
+      return new Response(imgBody(String(url)), { status: 200 });
+    }));
+    const m = await mod();
+    await m.cachePage("900041", PAGE_URLS[0]);
+    expect(await m.cacheCover("900041", "https://img.test/cover.jpg")).toBe(true);
+    const covers = [...memFs.keys()].filter((k) => k.includes("900041") && /\/cover\./.test(k));
+    // 只剩一张：留着 cover.jpg + cover.png 两份时，readdir 取到哪张全看顺序
+    expect(covers.map((k) => k.split("/").pop())).toEqual(["cover.png"]);
+    expect(await m.cachedCoverUrl("900041", "https://img.test/cover.jpg")).not.toBe("");
+  });
+
+  it("封面：manifest 里没有封面信息时，只要图还在就仍能显示", async () => {
+    if (backend !== "native") return;
+    stubImgFetch();
+    const m = await mod();
+    await m.cachePage("900042", PAGE_URLS[0]);
+    await m.cacheCover("900042", "https://img.test/cover.jpg");
+    // 模拟「manifest 被并发写覆盖 / 老版本根本没写进去」——磁盘上的图还在
+    memFs.delete("jm-offline/chapters/900042/meta.json");
+    m.invalidateCacheScan();
+    expect(await m.cachedCoverUrl("900042", "")).not.toBe("");
+    expect((await m.scanCachedChapters()).get("900042")).toEqual({ pages: 1, cover: true });
+  });
+
+  it("封面：老版本遗留的 cover.bin 会被替换掉，不与新图并存", async () => {
+    if (backend !== "native") return;
+    stubImgFetch();
+    const m = await mod();
+    await m.cachePage("900043", PAGE_URLS[0]);
+    memFs.set("jm-offline/chapters/900043/cover.bin", { data: btoa("LEGACY"), enc: "b64" });
+    expect(await m.cacheCover("900043", "https://img.test/cover.jpg")).toBe(true);
+    const covers = [...memFs.keys()].filter((k) => k.includes("900043") && /\/cover\b/.test(k));
+    expect(covers.map((k) => k.split("/").pop())).toEqual(["cover.jpg"]);
+    // 读回来的必须是新图，不是那张 LEGACY
+    const f = memFs.get("jm-offline/chapters/900043/cover.jpg");
+    expect(atob(f!.data)).toBe(imgBody("https://img.test/cover.jpg"));
+  });
+
+  it("封面：没有地址去查封面时，既不会抛错也不会凭空建容器", async () => {
+    const m = await mod();
+    expect(await m.cachedCoverUrl("900050", "")).toBe("");
+    if (backend === "native") expect(memFs.size).toBe(0);
+    else expect(fake.store.size).toBe(0);
   });
 
   it("只读路径不创建容器：不存在的话查了也不会凭空出现", async () => {

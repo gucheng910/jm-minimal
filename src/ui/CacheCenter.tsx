@@ -83,18 +83,43 @@ function GroupCover({ group }: { group: BookGroup }) {
     let alive = true;
     (async () => {
       for (const t of group.chapters) {
-        if (!t.cover) continue;
-        let u = await cachedCoverUrl(t.id, t.cover);
+        /**
+         * 不再 `if (!t.cover) continue` —— **任务里记的地址**和**磁盘上有没有封面**是两件事。
+         * 老任务、从收藏/缓存中心重新缓存的话，`t.cover` 往往是空串，但封面早就存下来了；
+         * 原来那句跳过让这些封面永远不显示，看起来就跟"根本没缓存封面"一模一样。
+         */
+        let u = await cachedCoverUrl(t.id, t.cover || "");
         /**
          * 有页无封面 = 半成品（老版本整话缓存失败的遗留），或上次封面下载失败。
          * 在这里补一次：之前封面失败是完全静默的，用户只能看到"缓存好的漫画没有封面"。
-         * 补的时候也优先走 `t.cover`（它现在优先是接口直链，见 useAlbumDetail 的 keepImage）。
          */
         if (!u && !coverTried.has(t.id)) {
+          const url = t.cover || group.cover || "";
+          if (!url || !url.startsWith("http")) continue; // 没有地址：这次补不了，下次进来还能再试
           coverTried.add(t.id);
-          if (await ensureCovers([{ id: t.id, cover: t.cover }], 1)) u = await cachedCoverUrl(t.id, t.cover);
+          const fixed = await ensureCovers([{ id: t.id, cover: url }], 1);
+          if (fixed) u = await cachedCoverUrl(t.id, url);
+          // 失败就放开限制：网络抖一次不该让这一话在整个会话里都不再尝试
+          else coverTried.delete(t.id);
         }
         if (u) { if (alive) { blobRef.current = u; setSrc(u); } return; }
+      }
+      /**
+       * 任务里没有任何封面地址（从书架/收藏进阅读器缓存的话，任务 meta 常常没有 cover 字段）：
+       * 从**本地书元数据**再取一次。只试第一话、只试一次 —— 补封面不该拖慢列表。
+       */
+      if (!group.cover) {
+        const meta = await getBook(group.bookId).catch(() => null);
+        const t = group.chapters[0];
+        if (meta?.cover && t && !coverTried.has(t.id)) {
+          coverTried.add(t.id);
+          if (await ensureCovers([{ id: t.id, cover: meta.cover }], 1)) {
+            const u = await cachedCoverUrl(t.id, meta.cover);
+            if (u) { if (alive) { blobRef.current = u; setSrc(u); } return; }
+          } else {
+            coverTried.delete(t.id);
+          }
+        }
       }
       if (alive && group.cover && group.cover.startsWith("http")) setSrc(group.cover);
     })();

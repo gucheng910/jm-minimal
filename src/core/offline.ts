@@ -25,6 +25,13 @@ import type { ReadPage } from "./types";
 export const OFFLINE_PREFIX = "jm-offline-";
 const COVER_NAME = "cover";
 const MANIFEST_NAME = "meta.json";
+/**
+ * 封面文件名的判定：`cover.<ext>`，但**排除** `cover.tmp`（写入途中的临时文件）。
+ * 早先这里写成 `cover(\.[a-z0-9]+)?` 时踩过一个隐蔽的坑：清理"旧封面"的那一步
+ * 把刚到手的 cover.tmp 也当成旧文件删了，紧接着 rename 就报"文件不存在"——
+ * 表现为封面永远写不成功，而且原因只在临时名里露一次。
+ */
+const COVER_FILE_RE = /^cover\.(?!tmp$)[a-z0-9]+$/i;
 
 export function cacheName(id: number | string): string {
   return OFFLINE_PREFIX + String(id);
@@ -98,7 +105,44 @@ async function tryFetch(url: string, attempt = 0): Promise<Blob | null> {
 
 function extOf(url: string): string {
   const m = url.split("?")[0].match(/\.(webp|jpg|jpeg|png|gif)$/i);
-  return m ? m[1].toLowerCase() : "bin";
+  if (!m) return "";
+  return m[1].toLowerCase() === "jpeg" ? "jpg" : m[1].toLowerCase();
+}
+
+/**
+ * 图片格式探测（读字节魔数）。
+ *
+ * ⚠️ 封面文件名不能只看 URL 后缀：图床的封面地址常常是 `.../media/albums/xxx`
+ * 这种**不带后缀**的形式，早先 `extOf()` 对它返回 "bin"，于是落成 `cover.bin` ——
+ * WebView 当初按扩展名发 MIME，`application/octet-stream` 交给 `<img>` 就不一定渲染了。
+ * 落盘前拿真实字节判一次，文件名才和内容一致。
+ */
+function sniffImageExt(bytes: Uint8Array): string {
+  const at = (i: number) => bytes[i] || 0;
+  if (at(0) === 0xff && at(1) === 0xd8 && at(2) === 0xff) return "jpg";
+  if (at(0) === 0x89 && at(1) === 0x50 && at(2) === 0x4e && at(3) === 0x47) return "png";
+  if (at(0) === 0x47 && at(1) === 0x49 && at(2) === 0x46) return "gif";
+  if (at(0) === 0x52 && at(1) === 0x49 && at(2) === 0x46 && at(3) === 0x46
+    && at(8) === 0x57 && at(9) === 0x45 && at(10) === 0x42 && at(11) === 0x50) return "webp";
+  if (at(0) === 0x42 && at(1) === 0x4d) return "bmp";
+  return "";
+}
+
+function extFromMime(type?: string): string {
+  const t = String(type || "").toLowerCase();
+  if (t === "image/jpeg" || t === "image/jpg") return "jpg";
+  if (t === "image/png") return "png";
+  if (t === "image/gif") return "gif";
+  if (t === "image/webp") return "webp";
+  if (t === "image/bmp") return "bmp";
+  return "";
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 const pageFile = (page: number, ext: string) => "p" + String(page).padStart(4, "0") + "." + ext;
@@ -396,7 +440,7 @@ class NativeBackend implements OfflineBackend {
 
   async putPage(id: string, page: number, url: string, blob: Blob): Promise<boolean> {
     try {
-      const name = pageFile(page, extOf(url));
+      const name = pageFile(page, extOf(url) || "jpg");
       const data = base64FromBuffer(await blob.arrayBuffer());
       // 先写页文件（失败就直接返回，不会留下只有 manifest 的空目录）
       await (await FS()).Filesystem.writeFile({
@@ -419,13 +463,18 @@ class NativeBackend implements OfflineBackend {
   }
 
   async putCover(id: string, coverUrl: string, blob: Blob | null): Promise<boolean> {
-    const ext = extOf(coverUrl);
-    const path = this.path(id, COVER_NAME + "." + ext);
+    /**
+     * 先落成 `cover.tmp`，等**真实字节**判出格式后再改成 `cover.<ext>`。
+     * 直接按 URL 猜后缀会踩两个坑：封面地址常常不带后缀（→ 旧代码落成 `cover.bin`），
+     * 或者带一个和真实内容不符的后缀。文件名一旦写错，`<img>` 拿到的 MIME 就可能是
+     * `application/octet-stream`，表现正好是「路径都对、图就是不显示」。
+     */
+    const tmp = COVER_NAME + ".tmp";
     try {
       if (blob) {
         const data = base64FromBuffer(await blob.arrayBuffer());
         await (await FS()).Filesystem.writeFile({
-          path,
+          path: this.path(id, tmp),
           data,
           directory: Directory.Data,
           recursive: true
@@ -444,17 +493,67 @@ class NativeBackend implements OfflineBackend {
         await (await FS()).Filesystem.mkdir({ path: this.dir(id), directory: Directory.Data, recursive: true });
         await (await FS()).Filesystem.downloadFile({
           url: coverUrl,
-          path,
+          path: this.path(id, tmp),
           directory: Directory.Data
         });
       }
+      // 真实格式：字节魔数 > Content-Type > URL 后缀；都不认识就按 jpg
+      // （比 "bin" 可靠得多 —— WebView 按扩展名发 MIME，`.bin` 会拿到 octet-stream）
+      const sniffed = await this.sniffCoverFile(id, tmp);
+      const ext = sniffed || extFromMime(blob?.type) || extOf(coverUrl) || "jpg";
+      await this.replaceCoverFile(id, tmp, COVER_NAME + "." + ext);
       const meta = (await this.manifest(id)) || {};
       await this.writeManifest(id, { ...meta, coverUrl, coverExt: ext });
       return true;
     } catch (err) {
-      // 封面失败不阻塞阅读，但也要留下原因（否则"有缓存没封面"同样无从解释）
       noteFailure("封面写入失败", err);
       return false;
+    }
+  }
+
+  /** 读封面文件头判断图片格式（封面通常几百 KB，这点开销换来文件名与内容一致） */
+  private async sniffCoverFile(id: string, name: string): Promise<string> {
+    try {
+      const r = await (await FS()).Filesystem.readFile({ path: this.path(id, name), directory: Directory.Data });
+      if (typeof r.data !== "string" || !r.data) return "";
+      return sniffImageExt(base64ToBytes(r.data).subarray(0, 16));
+    } catch {
+      return "";
+    }
+  }
+
+  /**
+   * 把临时封面改成最终名，并清掉同目录里其它 `cover.*`。
+   * 不清旧的会留下 cover.jpg + cover.webp 两份（上次按后缀命名、这次按魔数命名），
+   * `coverFileName()` 取到哪张就全看 readdir 的顺序 —— 那是最难查的一类"有时有、有时没有"。
+   */
+  private async replaceCoverFile(id: string, tmp: string, name: string): Promise<void> {
+    const Fs = (await FS()).Filesystem;
+    try {
+      const r = await Fs.readdir({ path: this.dir(id), directory: Directory.Data });
+      for (const f of r.files) {
+        if (!COVER_FILE_RE.test(f.name)) continue;
+        if (f.name.toLowerCase() === name.toLowerCase()) continue;
+        await Fs.deleteFile({ path: this.path(id, f.name), directory: Directory.Data }).catch(() => { /* 已被删掉 */ });
+      }
+    } catch { /* 目录读不到就让 rename 自己报错 */ }
+    try {
+      await Fs.rename({ from: this.path(id, tmp), to: this.path(id, name), directory: Directory.Data });
+    } catch {
+      // 某些平台的 rename 不覆盖已存在的目标：先删再改名
+      await Fs.deleteFile({ path: this.path(id, name), directory: Directory.Data }).catch(() => { /* 不存在 */ });
+      await Fs.rename({ from: this.path(id, tmp), to: this.path(id, name), directory: Directory.Data });
+    }
+  }
+
+  /** 封面文件的实际名字（只认磁盘，不认 manifest —— manifest 里那行可能没写成） */
+  private async coverFileName(id: string): Promise<string> {
+    try {
+      const r = await (await FS()).Filesystem.readdir({ path: this.dir(id), directory: Directory.Data });
+      const hit = r.files.map((f) => f.name).filter((n) => COVER_FILE_RE.test(n));
+      return hit[0] ? hit[0].toLowerCase() : "";
+    } catch {
+      return "";
     }
   }
 
@@ -510,6 +609,10 @@ class NativeBackend implements OfflineBackend {
   }
 
   async hasCover(id: string): Promise<boolean> {
+    // 以**磁盘上的图**为准：manifest 里那行 `coverUrl` 是"打算存"，不是"已存"。
+    // 之前只看 manifest，一旦它被并发写覆盖 / 老版本没写成，就会出现
+    // 「图明明在沙盒里，缓存中心却说没封面，于是每次进来都重下一遍」。
+    if (await this.coverFileName(id)) return true;
     const meta = await this.manifest(id);
     return Boolean(meta?.coverUrl);
   }
@@ -547,10 +650,20 @@ class NativeBackend implements OfflineBackend {
   }
 
   async coverUrl(id: string, _coverUrl: string): Promise<string> {
-    const meta = await this.manifest(id);
-    const ext = meta?.coverExt || "bin";
+    /**
+     * 名字从目录里读，不从 manifest 的 `coverExt` 拼。
+     * 旧写法在 manifest 缺字段时回落到 `cover.bin` —— 而实际文件可能叫 cover.jpg，
+     * 于是 getUri 抛错、函数返回空串，界面就永远只有首字占位。
+     */
+    let name = await this.coverFileName(id);
+    if (!name) {
+      const meta = await this.manifest(id);
+      const ext = meta?.coverExt || "";
+      if (!ext) return "";
+      name = COVER_NAME + "." + ext;
+    }
     try {
-      const uri = await (await FS()).Filesystem.getUri({ path: this.path(id, COVER_NAME + "." + ext), directory: Directory.Data });
+      const uri = await (await FS()).Filesystem.getUri({ path: this.path(id, name), directory: Directory.Data });
       return Capacitor.convertFileSrc(uri.uri);
     } catch {
       return "";
@@ -722,7 +835,7 @@ export async function toOfflinePageUrls(id: number | string, pages: ReadPage[]):
       try {
         // 用**真实页号**而不是数组下标：中途有页失败过的话页号会有洞（1,2,4…），
         // 下标会把第 4 页当第 3 页去找，读到的就是空（回落联网）。
-        const url = await backend().pageUrl(sid, p.page || i + 1, extOf(p.image));
+        const url = await backend().pageUrl(sid, p.page || i + 1, extOf(p.image) || "jpg");
         if (!url) { out[i] = p; continue; }
         // blob URL 会丢失文件名；scramble 重排需要原名，因此随页携带
         out[i] = { page: p.page, image: trackBlob(url), name: p.name || pageFileName(p.image) };
@@ -886,10 +999,16 @@ export async function ensureCovers(list: Array<{ id: string; cover?: string }>, 
   return fixed;
 }
 
-/** 读取已缓存封面（cache 不存在时直接返回空，不创建任何东西） */
-export async function cachedCoverUrl(id: number | string, coverUrl: string): Promise<string> {
+/**
+ * 读取已缓存封面（cache 不存在时直接返回空，不创建任何东西）。
+ *
+ * `coverUrl` 允许为空：**封面在不在磁盘上，和调用方记不记得那张图的地址是两件事**。
+ * 老任务、从缓存中心/收藏进阅读器缓存的那些话，任务里的 `cover` 字段可能是空串，
+ * 但图早就存下来了 —— 原来这里 `if (!coverUrl) return ""` 把这种情况全判死，
+ * 于是用户看到的就是「缓存好了，但永远没有封面」。
+ */
+export async function cachedCoverUrl(id: number | string, coverUrl = ""): Promise<string> {
   const sid = String(id);
-  if (!coverUrl) return "";
   try {
     if (!(await backend().has(sid))) return "";
     const url = await backend().coverUrl(sid, coverUrl);

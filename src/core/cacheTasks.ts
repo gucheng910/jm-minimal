@@ -4,7 +4,7 @@
 import { cacheCover, cachePage, clearAllAlbumCaches, deleteAlbumCache, lastOfflineError, pruneEmptyCaches, resetOfflineError } from "./offline";
 import { ensureBookMeta } from "./bookSync";
 import { emit } from "./bus";
-import { clearAllMeta, deleteBook, deleteChapter, getChapter, listChapters, putBook, putChapter, type BookMeta } from "./offlineMeta";
+import { clearAllMeta, deleteBook, deleteChapter, getBook, getChapter, listChapters, putBook, putChapter, type BookMeta } from "./offlineMeta";
 import { knownBookId } from "./series";
 import type { ReadPage } from "./types";
 
@@ -195,6 +195,14 @@ export async function enqueueCache(meta: {
     scrambleId: meta.scrambleId, total: meta.pages.length, pages: meta.pages, cachedAt: Date.now()
   }).catch(() => { /* ignore */ });
 
+  /**
+   * 封面地址有三个来源：阅读器传下来的 `meta.cover`、书级元数据里的 `bookMeta.cover`，
+   * 以及**已经落在 IDB 里的书元数据**（从缓存中心/收藏重新缓存时，前两个可能都是空串）。
+   * 三层都空才真的没有地址 —— 少了最后一层，这条路径缓存的漫画就永远不会有封面。
+   */
+  const cover = meta.cover || meta.bookMeta?.cover
+    || (await getBook(bookId).catch(() => null))?.cover || "";
+
   const entry: CacheTaskMeta = {
     id,
     bookId,
@@ -203,12 +211,7 @@ export async function enqueueCache(meta: {
     sort: meta.sort,
     author: meta.author || "",
     category: meta.category || "",
-    /**
-     * 封面地址有两个来源：阅读器传下来的 `meta.cover`，以及书级元数据里的 `bookMeta.cover`。
-     * 从缓存中心 / 收藏进阅读器时，前者可能是空串（离线详情没有详情回包），
-     * 后者往往还在 —— 少了这层兜底，这些路径缓存的漫画就永远不会有封面。
-     */
-    cover: meta.cover || meta.bookMeta?.cover || "",
+    cover,
     scrambleId: meta.scrambleId,
     total: meta.pages.length,
     done: 0,
@@ -346,9 +349,24 @@ async function runLoop(): Promise<void> {
       if (fail === 0 && ok >= pages.length) {
         t.status = "done";
         t.error = "";
-        // 任务可能已被删除（用户边下边删）：此时不要再写封面，否则会重建一个空 cache
-        if (t.cover && tasks.some((x) => x.id === sid)) {
-          await cacheCover(sid, t.cover).catch(() => { /* ignore */ });
+        /**
+         * 封面在这里补最后一步。任务里的 `cover` 若是空串（老任务 / 入口没带地址），
+         * 再从书元数据取一次 —— 没有地址就永远下不了封面，这是"缓存好了没封面"的主因之一。
+         * 任务可能已被删除（用户边下边删），所以用最新列表里的那条，且失败不影响 done 状态。
+         */
+        const cur = tasks.find((x) => x.id === sid);
+        if (cur) {
+          const coverUrl = cur.cover || (await getBook(cur.bookId).catch(() => null))?.cover || "";
+          if (coverUrl) {
+            const got = await cacheCover(sid, coverUrl).catch(() => false);
+            if (got) {
+              cur.cover = coverUrl;
+              cur.updatedAt = Date.now();
+              save();
+              // 封面是任务 done 之后才落盘的：不通知一次，缓存中心会一直显示首字占位
+              notify();
+            }
+          }
         }
       } else {
         t.status = "failed";
