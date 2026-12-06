@@ -150,6 +150,12 @@ export interface AlbumDetail {
   id: number | string;
   name: string;
   images?: unknown[];
+  /**
+   * 封面直链。官方详情回包里**没有**这个字段，它只来自列表摘要（`AlbumSummary.image`）。
+   * 保留它是有实际用途的：图床地址（setting.img_host）在部分网络下是死的，
+   * 而接口给的直链往往还是活的 —— 缓存封面时优先用直链，能显著提高"封面真的存下来"的概率。
+   */
+  image?: string;
   addtime?: string | number;
   description?: string | null;
   total_views?: number | string;

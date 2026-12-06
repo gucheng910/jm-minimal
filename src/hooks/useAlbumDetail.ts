@@ -211,7 +211,14 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
   const fetchDetail = useCallback(async (id: number | string, reqId: number): Promise<void> => {
     const d = await client.getAlbum(id).catch(() => null);
     if (reqIdRef.current !== reqId || !d) return;
-    applyDetail(d);
+    /**
+     * 详情回包里没有封面直链（只有列表摘要才有），但 `applyDetail(d)` 会**整体替换**掉乐观快照，
+     * 于是快照里那份可用的 `image` 就被丢了 —— 之后封面地址只能靠 `img_host` 拼，
+     * 而 `img_host` 在部分网络下是死的。表现就是：列表有封面，缓存下来的没有。
+     * 这里把快照里的直链接回来（回包自带就优先用回包的）。
+     */
+    const keepImage = d.image || detailRef.current?.image;
+    applyDetail(keepImage ? { ...d, image: keepImage } : d);
     // 话级一回就预取正文：连载不必等书级补全那一个 RTT（prefetchReadId 自己会判付费/目标话）
     schedulePrefetch();
     const bookId = bookIdOf(d);

@@ -65,7 +65,13 @@ interface OfflineBackend {
   download(url: string, hints?: string): Promise<Blob | null>;
   /** 先下载、成功才写页；返回 false 表示失败且**不留下任何痕迹** */
   putPage(id: string, page: number, url: string, blob: Blob): Promise<boolean>;
-  putCover(id: string, coverUrl: string, blob: Blob): Promise<void>;
+  /**
+   * 存封面。`blob` 为 null 表示"上层没下到字节" —— native 后端会用
+   * `Filesystem.downloadFile` 走原生 HTTP 再试一次（不受 CORS 约束），
+   * web 后端没有这条退路，直接返回 false。
+   * 返回 false = 封面真的没存下来（调用方据此提示，不能再静默）。
+   */
+  putCover(id: string, coverUrl: string, blob: Blob | null): Promise<boolean>;
   listPages(id: string): Promise<Array<{ page: number; ext: string; key?: string }>>;
   manifest(id: string): Promise<{ pages?: PageEntry[]; coverUrl?: string; coverExt?: string } | null>;
   /** 该话是否已存封面（Cache 后端靠 `_cover_` 键名，native 靠 manifest） */
@@ -141,12 +147,16 @@ class CacheBackend implements OfflineBackend {
     }
   }
 
-  async putCover(id: string, coverUrl: string, blob: Blob): Promise<void> {
-    if (!this.available()) return;
+  async putCover(id: string, coverUrl: string, blob: Blob | null): Promise<boolean> {
+    // web 只能在拿到字节后转存；没字节就是失败（Cache API 无法自己发请求下载）。
+    if (!this.available() || !blob) return false;
     try {
       const cache = await caches.open(cacheName(id));
       await cache.put(coverUrl + "_cover_", new Response(blob, { status: 200 }));
-    } catch { /* 封面缓存失败不阻塞 */ }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async listPages(id: string): Promise<Array<{ page: number; ext: string; key?: string }>> {
@@ -285,6 +295,20 @@ export function resetOfflineError(): void {
   lastNativeFailure = "";
 }
 
+/**
+ * 封面失败与页失败**分开报**：页缓存失败会让整话 failed（用户会看到原因），
+ * 而封面失败的话任务仍然是 done —— 如果不单独留一条日志，
+ * "缓存好了但没封面"就永远只能靠猜。
+ * 同一个 URL 只打一次（一话只存一张封面，但重试会命中同一条）。
+ */
+const warnedCovers = new Set<string>();
+function warnCoverOnce(url: string): void {
+  if (warnedCovers.has(url)) return;
+  warnedCovers.add(url);
+  if (warnedCovers.size > 50) warnedCovers.clear();
+  try { console.warn("[jmd] 封面未缓存（与页图失败常见同一原因：图床不返回跨域头，或该地址已失效） " + url); } catch { /* ignore */ }
+}
+
 class NativeBackend implements OfflineBackend {
   readonly kind = "native" as const;
   private pageUrls = new Map<string, string>();
@@ -337,21 +361,43 @@ class NativeBackend implements OfflineBackend {
     }
   }
 
-  async putCover(id: string, coverUrl: string, blob: Blob): Promise<void> {
+  async putCover(id: string, coverUrl: string, blob: Blob | null): Promise<boolean> {
+    const ext = extOf(coverUrl);
+    const path = this.path(id, COVER_NAME + "." + ext);
     try {
-      const ext = extOf(coverUrl);
-      const data = base64FromBuffer(await blob.arrayBuffer());
-      await (await FS()).Filesystem.writeFile({
-        path: this.path(id, COVER_NAME + "." + ext),
-        data,
-        directory: Directory.Data,
-        recursive: true
-      });
+      if (blob) {
+        const data = base64FromBuffer(await blob.arrayBuffer());
+        await (await FS()).Filesystem.writeFile({
+          path,
+          data,
+          directory: Directory.Data,
+          recursive: true
+        });
+      } else {
+        /**
+         * 字节没下到（绝大多数情况是图床不返回 `Access-Control-Allow-Origin`，
+         * 而 `fetch(..., { mode: "cors" })` 在 WebView 里会因此直接 reject）。
+         *
+         * 这里改走原生下载：`Filesystem.downloadFile` 用的是原生 HTTP 栈，
+         * **不受 CORS 约束**，也不需要把整张图 base64 过一遍 JS。
+         * 这是封面能落盘的最后一层保障 —— 在此之前失败是完全静默的，
+         * 表现就是"缓存下来的漫画永远只有首字占位"。
+         */
+        // downloadFile 不像 writeFile 那样带 recursive，目录得先建好
+        await (await FS()).Filesystem.mkdir({ path: this.dir(id), directory: Directory.Data, recursive: true });
+        await (await FS()).Filesystem.downloadFile({
+          url: coverUrl,
+          path,
+          directory: Directory.Data
+        });
+      }
       const meta = (await this.manifest(id)) || {};
       await this.writeManifest(id, { ...meta, coverUrl, coverExt: ext });
+      return true;
     } catch (err) {
       // 封面失败不阻塞阅读，但也要留下原因（否则"有缓存没封面"同样无从解释）
       noteFailure("封面写入失败", err);
+      return false;
     }
   }
 
@@ -693,16 +739,48 @@ async function nextPageIndex(id: string, url: string): Promise<number> {
 }
 
 /** 封面按 URL 缓存在专辑同目录（key 与页面图区分）；同样先下载成功再写 */
-export async function cacheCover(id: number | string, coverUrl: string): Promise<void> {
+export async function cacheCover(id: number | string, coverUrl: string): Promise<boolean> {
   const sid = String(id);
-  if (!coverUrl) return;
+  if (!coverUrl) return false;
   try {
     const meta = await backend().manifest(sid);
-    if (meta?.coverUrl === coverUrl) return; // 已缓存同一张封面
+    // 已经有同一张就跳过（避免每次打开缓存中心都重下一遍）
+    if (meta?.coverUrl === coverUrl) return true;
   } catch { /* 继续 */ }
   const blob = await backend().download(coverUrl);
-  if (!blob) return;
-  await backend().putCover(sid, coverUrl, blob);
+  /**
+   * `blob === null` 也照样交给后端 —— native 侧会用原生下载再试一次。
+   * 这条退路是为了绕开 WebView 的 CORS：图床普遍不给 `Access-Control-Allow-Origin`，
+   * 而 `<img src>` 不受 CORS 约束，所以「列表有封面、缓存没有」完全可能同时成立。
+   */
+  const ok = await backend().putCover(sid, coverUrl, blob);
+  if (ok) {
+    // 扫描结果有 1.5s 记忆：不主动作废的话，刚补上的封面在缓存中心里要等过期才出现
+    invalidateCacheScan();
+  } else {
+    warnCoverOnce(coverUrl);
+  }
+  return ok;
+}
+
+/**
+ * 补封面：给「页已经缓存、但封面没有」的话补一次。
+ *
+ * 这是历史数据的唯一出口 —— 2.3.3 及更早版本里整话缓存是失败的（manifest 写不进去），
+ * 页图却已经落盘（它在 manifest 之前写），于是留下一批"有页、无 manifest、无封面"的半成品目录。
+ * 升级后这些目录不会自己重跑任务，封面也就永远补不上。
+ */
+export async function ensureCovers(list: Array<{ id: string; cover?: string }>, limit = 6): Promise<number> {
+  let fixed = 0;
+  for (const t of list) {
+    if (fixed >= limit) break;
+    if (!t.cover || !t.id) continue;
+    // 封面在 = 不用管；目录都不在 = 不是已缓存的话（补了会凭空造目录）
+    if (await backend().hasCover(t.id)) continue;
+    if (!(await backend().has(t.id))) continue;
+    if (await cacheCover(t.id, t.cover)) fixed += 1;
+  }
+  return fixed;
 }
 
 /** 读取已缓存封面（cache 不存在时直接返回空，不创建任何东西） */

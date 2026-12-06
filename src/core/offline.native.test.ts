@@ -16,6 +16,8 @@ import { Capacitor } from "@capacitor/core";
 type Blob_ = { data: string; enc?: "utf8" | "b64" };
 const memFs = new Map<string, Blob_>();
 const memDirs = new Set<string>();
+/** 走原生下载（Filesystem.downloadFile）的 URL —— 用来断言"fetch 被 CORS 挡住时确实换了条路" */
+const nativeDownloads: string[] = [];
 
 const norm = (p: string) => p.replace(/\/+/g, "/").replace(/\/$/, "");
 
@@ -93,6 +95,24 @@ vi.mock("@capacitor/filesystem", async (importOriginal) => {
         if (!memFs.has(n)) throw new Error("File does not exist: " + n);
         return { uri: "file:///data/" + n };
       },
+      async mkdir({ path }: { path: string; recursive?: boolean }) {
+        const n = norm(path);
+        const parts = n.split("/");
+        for (let i = 1; i <= parts.length; i++) memDirs.add(parts.slice(0, i).join("/"));
+        return {};
+      },
+      /**
+       * 原生下载：**不走 fetch**（不受 CORS 约束），这是它存在的全部意义。
+       * mock 里把 URL 记进 nativeDownloads，让测试能断言"确实走了这条退路"。
+       */
+      async downloadFile({ url, path }: { url: string; path: string; directory?: unknown }) {
+        nativeDownloads.push(String(url));
+        const n = norm(path);
+        const d = dirOf(n);
+        if (d && !memDirs.has(d)) throw new Error("Directory does not exist: " + d); // downloadFile 不会建目录
+        memFs.set(n, { data: btoa(imgBody(String(url))), enc: "b64" });
+        return { path: n };
+      },
       async rmdir({ path }: { path: string }) {
         const n = norm(path);
         if (!memDirs.has(n)) throw new Error("Directory does not exist: " + n);
@@ -144,6 +164,7 @@ let fake: ReturnType<typeof makeFakeCaches>;
 function resetFs() {
   memFs.clear();
   memDirs.clear();
+  nativeDownloads.length = 0;
 }
 
 /** 一个"图"的内容：把 URL 编进去，便于断言"写进去的确实是这一页的字节" */
@@ -307,6 +328,36 @@ describe.each(["native", "cache"] as const)("离线后端行为一致性（%s）
     expect(cover).not.toBe("");
     const scan = await m.scanCachedChapters();
     expect(scan.get("900005")).toEqual({ pages: 1, cover: true }); // 封面不算页
+  });
+
+  it("封面：fetch 被跨域挡住时，native 改走原生下载（不受 CORS 约束）", async () => {
+    if (backend !== "native") return; // web 没有这条退路（Cache API 不能自己发请求）
+    // 页图能下（正文 CDN 给了跨域头），封面所在的图床不给 → 浏览器里 fetch 直接 reject
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url).includes("/media/albums/")) throw new TypeError("Failed to fetch");
+      return new Response(imgBody(String(url)), { status: 200 });
+    }));
+    const m = await mod();
+    await m.cachePage("900020", PAGE_URLS[0]);
+    const cover = "https://img.test/media/albums/900020_3x4.jpg?v=1";
+    expect(await m.cacheCover("900020", cover)).toBe(true);
+    // 关键判据：确实换了条路，而不是"恰好成功了"
+    expect(nativeDownloads).toEqual([cover]);
+    expect(await m.cachedCoverUrl("900020", cover)).not.toBe("");
+    expect((await m.scanCachedChapters()).get("900020")).toEqual({ pages: 1, cover: true });
+  });
+
+  it("ensureCovers：给「有页无封面」的历史缓存补上，且不重复下载", async () => {
+    stubImgFetch();
+    const m = await mod();
+    // 模拟老版本留下的半成品：页图写进去了（它在 manifest 之前写），封面从没写过
+    await m.cachePage("900021", PAGE_URLS[0]);
+    expect((await m.scanCachedChapters()).get("900021")).toEqual({ pages: 1, cover: false });
+    const cover = "https://img.test/cover-a.jpg";
+    expect(await m.ensureCovers([{ id: "900021", cover }])).toBe(1);
+    expect((await m.scanCachedChapters()).get("900021")).toEqual({ pages: 1, cover: true });
+    // 已经有封面 = 不再重复下载（缓存中心每次打开都会调一遍）
+    expect(await m.ensureCovers([{ id: "900021", cover }])).toBe(0);
   });
 
   it("只读路径不创建容器：不存在的话查了也不会凭空出现", async () => {

@@ -10,7 +10,7 @@ import {
   cacheList, chapterPages, clearAllCacheTasks, pauseCache, reDownloadCache, rekeyBook, removeCache, resumeCache,
   type CacheTaskMeta
 } from "../core/cacheTasks";
-import { cachedCoverUrl, pagesFromCache, scanCachedChapters, toOfflinePageUrls, type CachedChapterInfo } from "../core/offline";
+import { cachedCoverUrl, ensureCovers, pagesFromCache, scanCachedChapters, toOfflinePageUrls, type CachedChapterInfo } from "../core/offline";
 import { ensureBookMeta } from "../core/bookSync";
 import { SkeletonRows } from "./SkeletonRows";
 import { knownBookId } from "../core/series";
@@ -72,6 +72,9 @@ function groupByBook(list: CacheTaskMeta[]): BookGroup[] {
   return arr.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+/** 已试过补封面的（模块级）：一话只补一次，避免每次进缓存中心都重下一遍 */
+const coverTried = new Set<string>();
+
 /** 封面：优先本书任意一话缓存下来的封面，否则回落到远程 URL（尺寸交给 CSS，避免覆盖 .list-item 的卡片布局） */
 function GroupCover({ group }: { group: BookGroup }) {
   const [src, setSrc] = useState("");
@@ -81,7 +84,16 @@ function GroupCover({ group }: { group: BookGroup }) {
     (async () => {
       for (const t of group.chapters) {
         if (!t.cover) continue;
-        const u = await cachedCoverUrl(t.id, t.cover);
+        let u = await cachedCoverUrl(t.id, t.cover);
+        /**
+         * 有页无封面 = 半成品（老版本整话缓存失败的遗留），或上次封面下载失败。
+         * 在这里补一次：之前封面失败是完全静默的，用户只能看到"缓存好的漫画没有封面"。
+         * 补的时候也优先走 `t.cover`（它现在优先是接口直链，见 useAlbumDetail 的 keepImage）。
+         */
+        if (!u && !coverTried.has(t.id)) {
+          coverTried.add(t.id);
+          if (await ensureCovers([{ id: t.id, cover: t.cover }], 1)) u = await cachedCoverUrl(t.id, t.cover);
+        }
         if (u) { if (alive) { blobRef.current = u; setSrc(u); } return; }
       }
       if (alive && group.cover && group.cover.startsWith("http")) setSrc(group.cover);

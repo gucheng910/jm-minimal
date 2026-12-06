@@ -30,6 +30,16 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "2.3.5",
+    date: "2026-12-06",
+    title: "缓存的漫画现在有封面了",
+    items: [
+      "缓存好的漫画在缓存中心里显示封面，不再是首字占位",
+      "封面下载失败时会自动换一条下载通路（部分图床不允许网页直接取图）",
+      "之前缓存过但没有封面的，打开缓存中心会自动补上"
+    ]
+  },
+  {
     version: "2.3.4",
     date: "2026-12-06",
     title: "修好缓存漫画：现在能真正存进手机",

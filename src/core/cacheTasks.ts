@@ -203,7 +203,12 @@ export async function enqueueCache(meta: {
     sort: meta.sort,
     author: meta.author || "",
     category: meta.category || "",
-    cover: meta.cover || "",
+    /**
+     * 封面地址有两个来源：阅读器传下来的 `meta.cover`，以及书级元数据里的 `bookMeta.cover`。
+     * 从缓存中心 / 收藏进阅读器时，前者可能是空串（离线详情没有详情回包），
+     * 后者往往还在 —— 少了这层兜底，这些路径缓存的漫画就永远不会有封面。
+     */
+    cover: meta.cover || meta.bookMeta?.cover || "",
     scrambleId: meta.scrambleId,
     total: meta.pages.length,
     done: 0,

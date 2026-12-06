@@ -727,7 +727,7 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     const d = album.detail;
     if (!d) return undefined;
     const bookId = bookIdOf(d);
-    return bookMetaFromDetail(d, albumCoverUrl({ id: bookId, name: d.book_name || d.name || "", update_at: d.addtime }));
+    return bookMetaFromDetail(d, albumCoverUrl({ id: bookId, name: d.book_name || d.name || "", update_at: d.addtime, image: d.image }));
   }, [album.detail]);
 
   /**
@@ -835,7 +835,7 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
         onBack={exitReaderToDetail}
         meta={{
           author: Array.isArray(d?.author) ? d!.author.join("/") : (typeof d?.author === "string" ? d.author : ""),
-          cover: d ? albumCoverUrl({ id: d.id, name: d.name || "", update_at: d.addtime }) : ""
+          cover: d ? albumCoverUrl({ id: d.id, name: d.name || "", update_at: d.addtime, image: d.image }) : ""
         }}
         bookMeta={readerBookMeta}
         chapterName={chapterLabel(chapter)}
