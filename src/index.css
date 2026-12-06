@@ -853,14 +853,16 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   overflow: hidden;
   word-break: break-all;
 }
-/* 图**没**加载成功时（缺 Cover 加的 .in）让整个 <img> 什么都不画。
+/* 图**没**加载成功时（AlbumCard 的 Cover 加的 .in）让整个 <img> 什么都不画。
    不这么做的话：浏览器会给挂掉的 <img> 自己排一遍 alt 文字（外加破图标），
    那层画在 .thumb-fallback **之上** —— 两层同样的书名叠在一起，
    看上去就是"封面渲染坏了"（弱网/换源失败时整屏都这样）。
    用 visibility 而不是 display：占位与尺寸照旧，比例盒与栅格完全不受影响。
-   ⚠️ 选择器只挂 .list-item：.in 由 AlbumCard 的 Cover 独家写入；缓存中心那个
-   <img class="thumb"> 从不加 .in，套同一条会把它整片藏掉（它走自己的 onError）。 */
-.list-item > .thumb-box > .thumb:not(.in) { visibility: hidden; }
+   ⚠️ `.in` 只由 AlbumCard 的 Cover 写入。缓存中心（CacheCenter 的 GroupCover）**也**用
+   `.list-item + .thumb-box + img.thumb` 这套 DOM，但它的图不走 .in、失败靠 onError，
+   结果整块被这条规则藏掉 —— 「缓存好的漫画怎么都没有封面」就是这个原因
+   （数据层怎么修都白费，因为它根本没被画出来）。所以这里按容器豁免 .group-cover。 */
+.list-item > .thumb-box:not(.group-cover) > .thumb:not(.in) { visibility: hidden; }
 
 /* ---------- 加载 / 空反馈 ---------- */
 .loading-box {

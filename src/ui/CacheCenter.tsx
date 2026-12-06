@@ -130,7 +130,13 @@ function GroupCover({ group }: { group: BookGroup }) {
   }, [group.bookId, group.cover, group.chapters]);
   if (!src) return <div className="thumb empty">{group.title.slice(0, 1)}</div>;
   return (
-    <span className="thumb-box">
+    /**
+     * `group-cover` 这个类不是样式钩子而是**豁免标记**：`.list-item > .thumb-box > .thumb:not(.in)`
+     * 那条「没加载成功就别画」的规则会命中这里（缓存中心的列表项同样用 .list-item），
+     * 而这里的图不加 .in、失败靠 onError —— 整块被 visibility:hidden 藏掉，
+     * 于是数据层修好了也永远只剩首字占位。
+     */
+    <span className="thumb-box group-cover">
       <img className="thumb" src={src} alt={group.title} onError={(e) => { e.currentTarget.style.opacity = "0"; }} />
       <span className="thumb-fallback">{group.title.slice(0, 1)}</span>
     </span>

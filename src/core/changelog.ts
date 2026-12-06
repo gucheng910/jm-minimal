@@ -30,7 +30,7 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
-    version: "2.3.7",
+    version: "2.3.8",
     date: "2026-12-06",
     title: "修复了缓存错误的问题",
     items: ["修复了缓存错误的问题"]
