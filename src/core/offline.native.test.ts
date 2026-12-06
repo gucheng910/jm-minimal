@@ -267,6 +267,44 @@ describe.each(["native", "cache"] as const)("离线后端行为一致性（%s）
     expect(pages.map((p) => p.name)).toEqual(["00001", "00002", "00003"]);
   });
 
+  /**
+   * 生产路径不是"一页一页串行"，而是 `cacheTasks.runLoop` 的**批次并发**（BATCH=4）：
+   *   `await Promise.all(batch.map((p, k) => cachePage(sid, p.image, i + k + 1)))`
+   * 上面所有用例都用 for-await 串行跑，恰好绕开了并发下的页号分配问题。
+   *
+   * 这条用例按生产的真实调用方式压一遍，并且**故意让下载完成顺序与原始页序相反**
+   * （第 1 页最慢、第 8 页最快）—— 真实网络下完成顺序本来就是随机的，
+   * 页号若跟着"谁先下完"走，打开缓存漫画就是乱的。
+   */
+  it("批次并发缓存（BATCH=4，完成顺序倒序）：页序与原始一致、不丢页", async () => {
+    const urls = Array.from({ length: 8 }, (_, i) => "https://img.test/batch/" + (i + 1) + ".webp");
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const n = Number((String(url).match(/(\d+)\.webp$/) || [])[1]);
+      // 第 1 页等最久、第 8 页几乎立即完成 → 完成顺序 = 8,7,6,5… 与页序完全相反
+      await new Promise((r) => setTimeout(r, (9 - n) * 4));
+      return new Response(imgBody(String(url)), { status: 200 });
+    }));
+    const m = await mod();
+    for (let i = 0; i < urls.length; i += 4) {
+      await Promise.all(urls.slice(i, i + 4).map((u, k) => m.cachePage("900010", u, i + k + 1)));
+    }
+    const pages = await m.pagesFromCache("900010");
+    expect(pages.map((p) => p.image)).toEqual(urls);
+    expect(pages.map((p) => p.page)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect((await m.scanCachedChapters()).get("900010")?.pages).toBe(8);
+  });
+
+  it("并发下 manifest 不丢条目（页序索引必须是读-改-写串行的）", async () => {
+    const urls = Array.from({ length: 8 }, (_, i) => "https://img.test/lock/" + (i + 1) + ".webp");
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(imgBody(String(url)), { status: 200 })));
+    const m = await mod();
+    // 一次全并发（不传页码，走"数目录"分支）—— 只有写锁能保证 8 条都进 manifest
+    await Promise.all(urls.map((u) => m.cachePage("900011", u)));
+    const pages = await m.pagesFromCache("900011");
+    expect(pages).toHaveLength(8);
+    expect(new Set(pages.map((p) => p.page)).size).toBe(8); // 没有两个页抢同一个号
+  });
+
   it("相同的页列表重复缓存：幂等，不重复下载", async () => {
     const calls = stubImgFetch();
     const m = await mod();

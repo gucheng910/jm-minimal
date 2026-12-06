@@ -321,7 +321,11 @@ async function runLoop(): Promise<void> {
       if (loopGen !== gen) break; // 任务被删除/重下
       if ((t.status as string) === "paused") break;
       const batch = pages.slice(i, i + BATCH);
-      const results = await Promise.all(batch.map((p) => cachePage(sid, p.image).then((r) => r)));
+      // 页码 = 页列表下标 + 1（原始页序）。必须显式传：批次内 4 页是并发下载的，
+      // 靠"目录里已有几页"分配页号会跟着**下载完成顺序**走，页序就乱了。
+      const results = await Promise.all(
+        batch.map((p, k) => cachePage(sid, p.image, i + k + 1).then((r) => r))
+      );
       ok += results.filter(Boolean).length;
       fail += results.length - results.filter(Boolean).length;
       t.done = ok;

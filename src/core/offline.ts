@@ -110,9 +110,45 @@ const pageFile = (page: number, ext: string) => "p" + String(page).padStart(4, "
  * 没有理由把 Web 也换成 Filesystem 的 web 实现：那条路是 base64 存 IndexedDB，
  * 漫画页动辄几百 KB，体积 +33% 且全量过 JSON 序列化，老机型会卡。
  */
+/**
+ * 页序索引（web 后端）。
+ *
+ * Cache API 的 key 只有图片 URL，**没有"第几页"这回事**；旧实现按 URL 字典序读回，
+ * 于是 `…/10.jpg` 会排到 `…/2.jpg` 前面 —— 页缓存全成功，打开照样是乱的。
+ * 这里在同一个 cache 里存一条 JSON 记页序（与 `_cover_` 同思路），
+ * 让 web 的顺序与 native 的 manifest 完全一致。老缓存没有这条记录时回落字典序（仍可读）。
+ */
+const ORDER_KEY = "https://jm.local/_porder_";
+const ORDER_TAG = "_porder_";
+
+interface PageOrderEntry { page: number; url: string }
+
 class CacheBackend implements OfflineBackend {
   readonly kind = "cache" as const;
   private covers = new Map<string, string>();
+
+  private async readOrder(cache: Cache): Promise<PageOrderEntry[]> {
+    try {
+      const hit = await cache.match(ORDER_KEY);
+      if (!hit || !hit.ok) return [];
+      const j = (await hit.json()) as { pages?: PageOrderEntry[] };
+      return (j.pages || [])
+        .filter((p) => p && p.url)
+        .map((p) => ({ page: Number(p.page) || 0, url: String(p.url) }))
+        .filter((p) => p.page > 0)
+        .sort((a, b) => a.page - b.page);
+    } catch {
+      return [];
+    }
+  }
+
+  private async writeOrder(cache: Cache, pages: PageOrderEntry[]): Promise<void> {
+    // 纯文本 JSON 直接写：Cache API 存的是 Response，不需要 base64（与 Filesystem 不同）
+    await cache.put(ORDER_KEY, new Response(JSON.stringify({ pages }), {
+      status: 200,
+      headers: { "content-type": "application/json" }
+    }));
+  }
 
   private available(): boolean {
     return typeof window !== "undefined" && "caches" in window;
@@ -136,11 +172,16 @@ class CacheBackend implements OfflineBackend {
 
   download(url: string): Promise<Blob | null> { return tryFetch(url); }
 
-  async putPage(id: string, _page: number, url: string, blob: Blob): Promise<boolean> {
+  async putPage(id: string, page: number, url: string, blob: Blob): Promise<boolean> {
     if (!this.available()) return false;
     try {
       const cache = await caches.open(cacheName(id));
       await cache.put(url, new Response(blob, { status: 200 }));
+      // 同时记页面号：同一页重下时替换旧条目，不重复堆叠
+      const order = (await this.readOrder(cache)).filter((p) => p.page !== page && p.url !== url);
+      order.push({ page, url });
+      order.sort((a, b) => a.page - b.page);
+      await this.writeOrder(cache, order);
       return true;
     } catch {
       return false;
@@ -163,9 +204,15 @@ class CacheBackend implements OfflineBackend {
     if (!this.available()) return [];
     try {
       const cache = await caches.open(cacheName(id));
-      const keys = (await cache.keys()).map((k) => String(k.url)).filter((u) => !u.includes("_cover_"));
+      // 优先用记录的页序；没有（老缓存）才回落字典序
+      const order = await this.readOrder(cache);
+      if (order.length) {
+        return order.map((p) => ({ page: p.page, ext: extOf(p.url), key: p.url }));
+      }
+      const keys = (await cache.keys()).map((k) => String(k.url))
+        .filter((u) => !u.includes("_cover_") && !u.includes(ORDER_TAG));
       keys.sort();
-      // Cache 后端的"页码"来自 URL 字典序；key 即原始图片地址（重建页列表要用它）
+      // 老缓存没有页序记录：只能按 URL 字典序猜（可能乱序，但总比读不出来强）
       return keys.map((u, i) => ({ page: i + 1, ext: extOf(u), key: u }));
     } catch {
       return [];
@@ -199,8 +246,15 @@ class CacheBackend implements OfflineBackend {
     if (!this.available()) return "";
     const cache = await caches.open(cacheName(id)).catch(() => null);
     if (!cache) return "";
-    const keys = (await cache.keys()).map((k) => String(k.url)).filter((u) => !u.includes("_cover_")).sort();
-    const key = keys[page - 1];
+    const order = await this.readOrder(cache);
+    let key: string | undefined;
+    if (order.length) {
+      key = order.find((p) => p.page === page)?.url;
+    } else {
+      const keys = (await cache.keys()).map((k) => String(k.url))
+        .filter((u) => !u.includes("_cover_") && !u.includes(ORDER_TAG)).sort();
+      key = keys[page - 1];
+    }
     return key ? this.blobUrlOf(id, key) : "";
   }
 
@@ -228,8 +282,11 @@ class CacheBackend implements OfflineBackend {
         const id = name.slice(OFFLINE_PREFIX.length);
         const cache = await caches.open(name);
         const keys = await cache.keys();
-        // 只有封面不算已缓存：空 cache 与"仅封面"都不进结果（1.7.2 的判据）
-        if (keys.some((k) => !String(k.url).includes("_cover_"))) out.push(id);
+        // 只有封面/只有页序记录都不算已缓存：空 cache 与"仅封面"不进结果（1.7.2 的判据）
+        if (keys.some((k) => {
+          const u = String(k.url);
+          return !u.includes("_cover_") && !u.includes(ORDER_TAG);
+        })) out.push(id);
       }
       return out;
     } catch {
@@ -709,8 +766,39 @@ export async function pagesFromCache(id: number | string): Promise<ReadPage[]> {
   }
 }
 
-/** 缓存单页图片（已存在则跳过）；先下载成功再落盘，避免失败留下空目录 */
-export async function cachePage(id: number | string, url: string): Promise<boolean> {
+/**
+ * 同一话的写入必须串行。
+ *
+ * 原因：写一页要做三件事 —— 分配页号、写页文件、更新 manifest（读-改-写）。
+ * 这三件事没有一件是并发安全的：
+ *   · 页号来自「现在已有几页」，4 个并发会读到同一个数 → **拿到同一个页号**；
+ *   · manifest 后写者会用旧快照覆盖先写者 → **丢掉刚加的页条目**。
+ * 两者叠加的实际后果（2026-12 实测）：8 页并发缓存，目录里只剩 2 页，且是每批
+ * 最后完成的那一页 —— 打开缓存漫画就是"缺页 + 顺序乱"。
+ *
+ * 下载仍然并发（那是耗时大头），只把落盘这一小段排队。
+ */
+const writeLocks = new Map<string, Promise<unknown>>();
+
+function withWriteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = writeLocks.get(key) ?? Promise.resolve();
+  // 前一次失败也要继续排队（否则一次写失败会把这一话后续所有写全部短路）
+  const next = prev.then(fn, fn);
+  // 尾巴统一吃掉异常，只用来串行，不承载结果
+  const tail = next.then(() => undefined, () => undefined);
+  writeLocks.set(key, tail);
+  // 队列空了就把 key 回收：缓存中心的章节数可以很多，别让它变成一张只增不减的表
+  void tail.then(() => { if (writeLocks.get(key) === tail) writeLocks.delete(key); });
+  return next;
+}
+
+/**
+ * 缓存单页图片（已存在则跳过）；先下载成功再落盘，避免失败留下空目录。
+ *
+ * `page` = **该页在原始页列表里的序号（1 起）**，由调用方按页列表下标传入。
+ * 不传时才回落到"数目录"（老调用方式，仅串行场景正确）。
+ */
+export async function cachePage(id: number | string, url: string, page?: number): Promise<boolean> {
   const sid = String(id);
   try {
     if (await backend().hasPage(sid, url)) return true; // 幂等：同一张图不重复下载
@@ -721,21 +809,32 @@ export async function cachePage(id: number | string, url: string): Promise<boole
     noteFailure("图片下载失败", url);
     return false;
   }
-  const page = await nextPageIndex(sid, url);
-  return backend().putPage(sid, page, url, blob);
+  // 页号分配 + 写文件 + 写 manifest 一起进锁：下载并发，落盘串行
+  return withWriteLock(sid, async () => {
+    const finalPage = await nextPageIndex(sid, url, page);
+    return backend().putPage(sid, finalPage, url, blob);
+  });
 }
 
 /**
  * 该 URL 应该落在第几页。
- * native 后端从 manifest 里查（见过就复用原页码，保证重下/续下不重排）；
- * Cache 后端没有 manifest（靠 URL 本身索引），按"已有页数 + 1"递增 —— 它只影响顺序。
+ *
+ * 优先级：
+ *   1. manifest 里见过同一张图 → 复用原页码（重下/续下不重排，幂等）；
+ *   2. 调用方给了原始序号且该页号还空着 → 用它（**批次并发下唯一可靠的顺序来源**：
+ *      "目录里有几页"只能说下一个空位，下载完成顺序一变页序就跟着乱）；
+ *   3. 其余情况（老调用、换源未清空）→ 追加到末尾，保持原有语义。
  */
-async function nextPageIndex(id: string, url: string): Promise<number> {
+async function nextPageIndex(id: string, url: string, hint?: number): Promise<number> {
   const meta = await backend().manifest(id);
-  const known = (meta?.pages || []).find((p) => p.url === url);
+  const pages = meta?.pages || [];
+  const known = pages.find((p) => p.url === url);
   if (known) return known.page;
+  if (hint && hint > 0 && !pages.some((p) => p.page === hint)) return hint;
   const list = await backend().listPages(id);
-  return list.length + 1;
+  const used = new Set(list.map((x) => x.page));
+  // max + 1 而不是 length + 1：页号可能有洞（某页失败过），length 会撞上已占用的号
+  return (used.size ? Math.max(...used) : 0) + 1;
 }
 
 /** 封面按 URL 缓存在专辑同目录（key 与页面图区分）；同样先下载成功再写 */
@@ -796,8 +895,19 @@ export async function cachedCoverUrl(id: number | string, coverUrl: string): Pro
   }
 }
 
+/**
+ * 等某一话的写队列清空。
+ * 删目录（重下 / 清理）之前必须等：锁把落盘推迟了，若不等待，
+ * "删除"会发生在"在途的写"之前，删完又被写回几页旧图 —— 新任务从第 1 页重来，就撞车了。
+ */
+export async function waitWritesIdle(id: number | string): Promise<void> {
+  const tail = writeLocks.get(String(id));
+  if (tail) await tail.catch(() => { /* 结果不影响删除 */ });
+}
+
 export async function deleteAlbumCache(id: number | string): Promise<void> {
   try {
+    await waitWritesIdle(id);
     await backend().removeDir(String(id));
     invalidateCacheScan();
   } catch { /* ignore */ }
@@ -807,6 +917,7 @@ export async function deleteAlbumCache(id: number | string): Promise<void> {
 export async function clearAllAlbumCaches(): Promise<number> {
   let n = 0;
   try {
+    await Promise.all([...writeLocks.values()].map((p) => p.catch(() => undefined)));
     const ids = await backend().allIds();
     await Promise.all(ids.map(async (id) => {
       try { await backend().removeDir(id); n += 1; } catch { /* ignore */ }
