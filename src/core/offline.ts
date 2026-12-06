@@ -752,7 +752,7 @@ export async function pagesFromCache(id: number | string): Promise<ReadPage[]> {
     const meta = await backend().manifest(sid);
     const byPage = new Map<number, PageEntry>();
     for (const p of meta?.pages || []) byPage.set(p.page, p);
-    return list.map((item, i) => {
+    return list.map((item) => {
       const entry = byPage.get(item.page);
       // 原始地址来源按后端分：Cache 后端就是 cache 里的 URL（item.key）；
       // native 后端靠 manifest 里存的 url（页文件名 p0001.webp 无法还原原地址）
