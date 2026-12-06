@@ -18,7 +18,7 @@
 //   双后端共用同一条纪律：native 侧 `putPage` 里「写页文件 → 再写 manifest」，且只读一律先 readdir。
 //   详见 docs/30-1.7.2回归问题定位与修复.md
 import { Capacitor } from "@capacitor/core";
-import { Directory } from "@capacitor/filesystem/dist/esm/definitions";
+import { Directory, Encoding } from "@capacitor/filesystem/dist/esm/definitions";
 import { getPlatform } from "./platform";
 import type { ReadPage } from "./types";
 
@@ -255,6 +255,36 @@ function base64FromBuffer(buf: ArrayBuffer): string {
   return btoa(bin);
 }
 
+/**
+ * 最近一次原生后端失败的简短原因（诊断用）。
+ *
+ * 为什么需要它：缓存失败的两种原因（图下不下来 / 写不进沙盒）在旧代码里被两层 catch
+ * 完全吞掉，界面只剩一句"缓存失败"——用户不知道怎么办，排查的人也拿不到线索。
+ * 现在把原因记下来：`cacheTasks` 会把它拼进任务的错误文案（缓存中心可见），
+ * 同时按「同一句只打一次」的节奏写 console（`loggingBehavior: "production"` 会转到 logcat）。
+ */
+let lastNativeFailure = "";
+let lastLoggedFailure = "";
+function noteFailure(stage: string, detail: unknown): void {
+  const text = String(detail instanceof Error ? detail.message : detail).replace(/\s+/g, " ").slice(0, 140);
+  lastNativeFailure = stage + "：" + text;
+  if (lastNativeFailure !== lastLoggedFailure) {
+    lastLoggedFailure = lastNativeFailure;
+    // 一话几十页，失败时同一个原因会刷满日志 —— 只打第一次
+    try { console.warn("[jmd] 缓存失败 " + lastNativeFailure); } catch { /* ignore */ }
+  }
+}
+
+/** 缓存任务失败时的原因（当前会话内最后一次；空字符串 = 没有可用信息） */
+export function lastOfflineError(): string {
+  return lastNativeFailure;
+}
+
+/** 每个缓存任务开始前清空：避免上一次的原因被当成这一次的（只能说"上一次为什么失败"） */
+export function resetOfflineError(): void {
+  lastNativeFailure = "";
+}
+
 class NativeBackend implements OfflineBackend {
   readonly kind = "native" as const;
   private pageUrls = new Map<string, string>();
@@ -301,7 +331,8 @@ class NativeBackend implements OfflineBackend {
       pages.sort((a, b) => a.page - b.page);
       await this.writeManifest(id, { ...meta, pages });
       return true;
-    } catch {
+    } catch (err) {
+      noteFailure("写入沙盒失败", err);
       return false;
     }
   }
@@ -318,23 +349,58 @@ class NativeBackend implements OfflineBackend {
       });
       const meta = (await this.manifest(id)) || {};
       await this.writeManifest(id, { ...meta, coverUrl, coverExt: ext });
-    } catch { /* 封面缓存失败不阻塞 */ }
+    } catch (err) {
+      // 封面失败不阻塞阅读，但也要留下原因（否则"有缓存没封面"同样无从解释）
+      noteFailure("封面写入失败", err);
+    }
   }
 
+  /**
+   * manifest 是**文本**，必须显式声明 UTF-8。
+   *
+   * ⚠️ 这里曾经漏了 `encoding`，代价是「缓存从来没成功过」：
+   *    Capacitor Filesystem 的默认语义是**二进制** —— `writeFile` 不给 `encoding` 时，
+   *    它会把 `data` 当成 base64 去解码，**非 base64 文本直接抛错**（官方文档原话：
+   *    "If you do not provide encoding and use non-base64 data, an error will be thrown"）；
+   *    `readFile` 不给 `encoding` 时则按二进制读、**返回 base64 字符串**。
+   *    于是 `writeManifest(JSON.stringify(...))` 必然抛错 → 被 `putPage` 的 catch 吞掉 →
+   *    每页都返回 false → 整个缓存任务 failed。图片页文件其实写进去了（它是合法 base64），
+   *    所以还白占了空间；而 `manifest()` 读回来的是 base64，`JSON.parse` 也必然失败。
+   *    两者叠加 = 「任何漫画都缓存不了」，且因为两层 catch 都是静默的，界面上只剩一句"缓存失败"。
+   *
+   *    页图（putPage / putCover）反而不能加：它本来就是二进制，base64 正是它要的形式。
+   */
   private async writeManifest(id: string, meta: { pages?: PageEntry[]; coverUrl?: string; coverExt?: string }): Promise<void> {
     await (await FS()).Filesystem.writeFile({
       path: this.path(id, MANIFEST_NAME),
       data: JSON.stringify(meta),
       directory: Directory.Data,
+      encoding: Encoding.UTF8,
       recursive: true
     });
   }
 
   async manifest(id: string): Promise<{ pages?: PageEntry[]; coverUrl?: string; coverExt?: string } | null> {
     try {
-      const r = await (await FS()).Filesystem.readFile({ path: this.path(id, MANIFEST_NAME), directory: Directory.Data });
+      const r = await (await FS()).Filesystem.readFile({
+        path: this.path(id, MANIFEST_NAME),
+        directory: Directory.Data,
+        encoding: Encoding.UTF8
+      });
       const text = typeof r.data === "string" ? r.data : "";
-      return text ? JSON.parse(text) : null;
+      if (!text) return null;
+      // 兼容：修复前若有 manifest 侥幸落盘（某些平台把非 base64 当文本写进去了），
+      // 也可能是一段 base64。解析失败时再试一次 base64 解码，避免老用户的目录被判成"无 manifest"。
+      try {
+        return JSON.parse(text);
+      } catch {
+        try {
+          const decoded = atob(text);
+          return decoded ? JSON.parse(decoded) : null;
+        } catch {
+          return null;
+        }
+      }
     } catch {
       return null;
     }
@@ -604,7 +670,11 @@ export async function cachePage(id: number | string, url: string): Promise<boole
     if (await backend().hasPage(sid, url)) return true; // 幂等：同一张图不重复下载
   } catch { /* 继续走下载 */ }
   const blob = await backend().download(url);
-  if (!blob) return false;
+  if (!blob) {
+    // 下载失败与写入失败是两种完全不同的故障（网络/图床 vs 沙盒/权限），必须区分记录
+    noteFailure("图片下载失败", url);
+    return false;
+  }
   const page = await nextPageIndex(sid, url);
   return backend().putPage(sid, page, url, blob);
 }

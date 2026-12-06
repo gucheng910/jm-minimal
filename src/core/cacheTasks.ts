@@ -1,7 +1,7 @@
 // 缓存任务中心：队列化下载（暂停/继续/删除/失败提示），退出 App 即自动停止（无需额外处理）。
 // 存储分层（docs/28 §2.2 实测）：队列状态小、需同步读 → localStorage；
 // 每话 pages 约 5 KB、写频繁 → IndexedDB（localStorage 全量重写会卡主线程且 9.4 MB 硬顶）。
-import { cacheCover, cachePage, clearAllAlbumCaches, deleteAlbumCache, pruneEmptyCaches } from "./offline";
+import { cacheCover, cachePage, clearAllAlbumCaches, deleteAlbumCache, lastOfflineError, pruneEmptyCaches, resetOfflineError } from "./offline";
 import { ensureBookMeta } from "./bookSync";
 import { emit } from "./bus";
 import { clearAllMeta, deleteBook, deleteChapter, getChapter, listChapters, putBook, putChapter, type BookMeta } from "./offlineMeta";
@@ -311,6 +311,7 @@ async function runLoop(): Promise<void> {
     let ok = 0;
     let fail = 0;
     const sid = t.id;
+    resetOfflineError();
     for (let i = 0; i < pages.length; i += BATCH) {
       if (loopGen !== gen) break; // 任务被删除/重下
       if ((t.status as string) === "paused") break;
@@ -342,7 +343,12 @@ async function runLoop(): Promise<void> {
         }
       } else {
         t.status = "failed";
-        t.error = fail > 0 ? "有 " + fail + " 页缓存失败，可重试" : "缓存未完成";
+        // 附上真实原因（下载失败 / 写入沙盒失败）—— 只说"缓存失败"，用户既不知道该重试
+        // 还是该换网络，排查的人也只能靠猜。原因来自 offline 的 noteFailure，已截断。
+        const why = lastOfflineError();
+        t.error = fail > 0
+          ? "有 " + fail + " 页缓存失败" + (why ? "：" + why : "，可重试")
+          : "缓存未完成";
       }
       save();
       notify();

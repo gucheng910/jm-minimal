@@ -13,11 +13,20 @@ import { Capacitor } from "@capacitor/core";
 
 // ---------------------------------------------------------------- 内存 Filesystem
 
-type Blob_ = { data: string };
+type Blob_ = { data: string; enc?: "utf8" | "b64" };
 const memFs = new Map<string, Blob_>();
 const memDirs = new Set<string>();
 
 const norm = (p: string) => p.replace(/\/+/g, "/").replace(/\/$/, "");
+
+/**
+ * 真假卡里的 base64 校验。**这个 mock 必须复现 Capacitor Filesystem 的真实语义**，
+ * 否则测试会替生产代码的错误圆谎 —— 2026-12 的「缓存从来成功不了」就是被宽松 mock 藏住的：
+ *   真实语义（官方文档）：writeFile 不给 encoding = 写二进制，data 必须是 base64，否则 **抛错**；
+ *                        readFile 不给 encoding = 按二进制读，**返回 base64**。
+ *   旧 mock：无视 encoding，明文进明文出 → 生产代码把明文 JSON 传给二进制写入也"成功"了。
+ */
+const isBase64 = (s: string) => s.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(s);
 
 vi.mock("@capacitor/filesystem", async (importOriginal) => {
   const orig = await importOriginal<typeof import("@capacitor/filesystem")>();
@@ -53,12 +62,15 @@ vi.mock("@capacitor/filesystem", async (importOriginal) => {
         if (files.length === 0) throw new Error("Directory does not exist: " + n);
         return { files };
       },
-      async readFile({ path }: { path: string }) {
+      async readFile({ path, encoding }: { path: string; encoding?: string }) {
         const v = memFs.get(norm(path));
         if (!v) throw new Error("File does not exist: " + norm(path));
-        return { data: v.data } as unknown as { data: string };
+        // 声明 utf8 读 → 得到文本（对二进制文件，真实实现给的是乱码，这里原样返回 base64 即可，
+        // 效果一样：调用方按文本解析会失败）；未声明 → 按二进制读，返回 base64。
+        if (encoding === "utf8") return { data: v.data };
+        return { data: v.enc === "utf8" ? btoa(v.data) : v.data };
       },
-      async writeFile({ path, data }: { path: string; data: string }) {
+      async writeFile({ path, data, encoding }: { path: string; data: string; encoding?: string }) {
         const n = norm(path);
         const d = dirOf(n);
         if (d && !memDirs.has(d)) {
@@ -66,7 +78,14 @@ vi.mock("@capacitor/filesystem", async (importOriginal) => {
           const parts = d.split("/");
           for (let i = 1; i <= parts.length; i++) memDirs.add(parts.slice(0, i).join("/"));
         }
-        memFs.set(n, { data: String(data) });
+        const text = String(data);
+        if (encoding === "utf8") {
+          memFs.set(n, { data: text, enc: "utf8" });
+        } else {
+          // 真实行为：不声明编码时必须给 base64，否则抛错（"an error will be thrown"）
+          if (!isBase64(text)) throw new Error("Invalid base64 data to write (missing encoding)");
+          memFs.set(n, { data: text, enc: "b64" });
+        }
         return { uri: "file:///data/" + n };
       },
       async getUri({ path }: { path: string }) {
