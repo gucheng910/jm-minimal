@@ -720,7 +720,9 @@ export async function toOfflinePageUrls(id: number | string, pages: ReadPage[]):
       if (i >= pages.length) return;
       const p = pages[i];
       try {
-        const url = await backend().pageUrl(sid, i + 1, extOf(p.image));
+        // 用**真实页号**而不是数组下标：中途有页失败过的话页号会有洞（1,2,4…），
+        // 下标会把第 4 页当第 3 页去找，读到的就是空（回落联网）。
+        const url = await backend().pageUrl(sid, p.page || i + 1, extOf(p.image));
         if (!url) { out[i] = p; continue; }
         // blob URL 会丢失文件名；scramble 重排需要原名，因此随页携带
         out[i] = { page: p.page, image: trackBlob(url), name: p.name || pageFileName(p.image) };
@@ -756,7 +758,9 @@ export async function pagesFromCache(id: number | string): Promise<ReadPage[]> {
       // native 后端靠 manifest 里存的 url（页文件名 p0001.webp 无法还原原地址）
       const url = entry?.url || item.key || "";
       return {
-        page: entry?.page ?? i + 1,
+        // 页号以 listPages 给的真实页号为准（item.page），**不能**用数组下标 i+1：
+        // 中途有页失败过的话页号有洞，下标会把第 3 页重新编号成第 2 页，之后取图就错位了。
+        page: entry?.page ?? item.page,
         image: url,
         name: entry?.name || (url ? pageFileName(url) : "p" + String(item.page).padStart(4, "0"))
       };

@@ -305,6 +305,20 @@ describe.each(["native", "cache"] as const)("离线后端行为一致性（%s）
     expect(new Set(pages.map((p) => p.page)).size).toBe(8); // 没有两个页抢同一个号
   });
 
+  it("页号有洞时按真实页号取图（不按数组下标找）", async () => {
+    stubImgFetch();
+    const m = await mod();
+    // 第 2 页永远失败 → 落盘页号是 1、3（有洞）。读的时候若用下标找，第 3 页会落到 p0002
+    expect(await m.cachePage("900012", "https://img.test/hole/1.webp", 1)).toBe(true);
+    expect(await m.cachePage("900012", "https://img.test/hole/3.webp", 3)).toBe(true);
+    const pages = await m.pagesFromCache("900012");
+    expect(pages.map((p) => p.page)).toEqual([1, 3]);
+    const urls = await m.toOfflinePageUrls("900012", pages);
+    expect(urls).toHaveLength(2);
+    // 两页都换成了本地地址；若按下标找，第二个会落空并回落到原网络地址
+    for (const u of urls) expect(u.image).not.toMatch(/^https?:/);
+  });
+
   it("相同的页列表重复缓存：幂等，不重复下载", async () => {
     const calls = stubImgFetch();
     const m = await mod();
