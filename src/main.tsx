@@ -5,6 +5,7 @@ import { registerPwa } from "./pwa";
 import { initDnsClean } from "./core/dnsClean";
 import { applyLowFx, isLowFx } from "./core/lowfx";
 import { applyThemeScale, loadThemeScale } from "./core/themeScale";
+import { applyAppearance, loadAppearance } from "./core/appearance";
 import { LOCAL_VERSION } from "./core/constants";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
 
@@ -13,6 +14,7 @@ applyLowFx();
 // 全局外观刻度（圆角 / 字号 / 疏密 / 强调色）也必须赶在首帧前挂上 ——
 // 否则首帧先按默认档渲染、下一帧再跳到用户档，字号/圆角会"跳一下"（与 applyLowFx 同理）。
 applyThemeScale(loadThemeScale());
+applyAppearance(loadAppearance());
 // 禁止浏览器自动滚动恢复（SPA 内部手动管理）
 try { history.scrollRestoration = "manual"; } catch { /* ignore */ }
 registerPwa();

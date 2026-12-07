@@ -11,6 +11,7 @@ import { popSheetLock, pushSheetLock } from "./core/uiLocks";
 // 阅读器内 4 个弹层（更快的源 / 阅读设置 / 换话 / 选话缓存）已整体搬到 ui/sheets：
 // 外壳走 ui/blocks 的 Sheet，弹体各自独立成组件。Reader 这边只留状态与调用。
 import { ReaderCacheSheet, ReaderChapterSheet, ReaderSettingsSheet, ReaderSourceSheet } from "./ui/sheets";
+import LottieLoader from "./ui/LottieLoader";
 import { measureImages, pickFastestSource, type SpeedItem } from "./core/speed";
 import { loadChromeLayout, saveChromeLayout, toggleChromeUnit, visibleChromeUnits } from "./core/chromeLayout";
 import type { ChromeLayoutConfig } from "./core/chromeLayout";
@@ -20,9 +21,10 @@ import { TAP_ZONES_CONTINUOUS, TAP_ZONES_SINGLE, loadTapInvert, resolveTapAction
 import { READER_STATUS_UNITS, READER_TOOL_UNITS, READER_TOP_UNITS, renderChromeUnits } from "./ui/chrome/units";
 import type { ReaderStatusCtx, ReaderToolCtx, ReaderTopCtx } from "./ui/chrome/units";
 import { pushToast } from "./ui/toast";
-import { deseaOn, makeCanvas, needsUnscramble, pageNameOf, scrambleSliceCount, SEAM_VISIBLE_SCORE, setDeseam } from "./core/scramble";
-import { offloadAvailable, paintScrambled, shutdownScrambleWorker } from "./core/scrambleOffload";
+import { deseaOn, makeCanvas, needsUnscramble, pageNameOf, pageNeedsUnscramble, scrambleSliceCount, SEAM_VISIBLE_SCORE, setDeseam } from "./core/scramble";
+import { decodeFusedPage, fusedHostBlocked, offloadAvailable, paintScrambled, shutdownScrambleWorker, type PaintResult } from "./core/scrambleOffload";
 import { resolveReaderScrollHost, scrollByHost, scrollToTopOf, scrollTopOf } from "./core/scrollHost";
+import { animateSpring, type SpringAnimation } from "./core/spring";
 import { chapterEstimate, pageWindow, ratioPct } from "./core/readerWindow";
 import { NO_SEAM, UI_KEYS } from "./core/constants";
 import { isLowFx } from "./core/lowfx";
@@ -36,7 +38,7 @@ type ReaderMode = "continuous" | "single";
 const MODE_KEY = UI_KEYS.readerMode;
 
 /** 翻页预取页数（非低配机）；低配机由 isLowFx() 降到 1 页 */
-const PRELOAD_AHEAD_PAGES = 3;
+const PRELOAD_AHEAD_PAGES = 4; // 预加载前探（fetch+decode）：慢网下给追赶留余量，见 WINDOW_AHEAD
 /** 预取防抖：停下翻页 60ms 后再发请求（原来是 180ms，快速连翻时等于没预取） */
 const PRELOAD_DEBOUNCE_MS = 60;
 
@@ -54,8 +56,8 @@ const PRELOAD_DEBOUNCE_MS = 60;
  * 取值权衡：一屏约放得下 1.5~2 页 → 前 4 页 ≈ 提前两屏开始解码，够一次普通手势滑动；
  * 后 2 页让"往回翻一点"不必重新解码。低配机（isLowFx）再砍一半，别和主线程抢解码。
  */
-const WINDOW_AHEAD = 4;
-const WINDOW_BEHIND = 2;
+const WINDOW_AHEAD = 6; // 前探 4→6：快滑时窗口前沿不被追上（追上就是占位盒伸缩跳动），低配档不变
+const WINDOW_BEHIND = 3; // 后留 2→3：回翻一屏内不重挂、不闪
 const WINDOW_AHEAD_LOW = 2;
 const WINDOW_BEHIND_LOW = 1;
 
@@ -246,7 +248,8 @@ function resetPageImage(im: HTMLImageElement): void {
 //
 // v2.3.x 起这两步都尽量在 **Worker** 里跑（core/scrambleOffload）：主线程只把回来的位图贴一次。
 // 没有 Worker 的老内核自动降级成原来那套同步路径，下面的队列/空闲调度两种路径共用。
-interface SeamTask { pageName: string; parts: number; img: HTMLImageElement }
+/** img=普通 <img> 页（从元素重绘）；fusedSrc=融合页（无 <img>，Worker 整趟重取字节） */
+interface SeamTask { pageName: string; parts: number; img?: HTMLImageElement; fusedSrc?: string }
 const seamTasks = new WeakMap<HTMLCanvasElement, SeamTask>();
 const seamQueue: HTMLCanvasElement[] = [];
 let seamPumping = false;
@@ -283,8 +286,23 @@ function enqueueSeam(cv: HTMLCanvasElement): void {
  * 日志字段与改造前逐字一致（判定值 / 残留 / 边界跳变 / 干净列数 / 剔除列数 / 保留遍数）——
  * 唯一区别是这些数据现在由 Worker 回传，而不是在这里同步量出来。
  */
+/** 融合页的二遍修复：让 Worker 整趟重取字节并顺带修复，回传位图贴回同一画布（尺寸不变） */
+async function repairFusedSeam(cv: HTMLCanvasElement, task: SeamTask): Promise<PaintResult> {
+  const fused = await decodeFusedPage(task.fusedSrc as string, task.parts, true, SEAM_VISIBLE_SCORE).catch(() => null);
+  if (!fused) return { ok: false, fixed: 0, bands: [], offloaded: true };
+  const ctx = cv.getContext("2d");
+  if (!ctx) { try { fused.bitmap.close(); } catch { /* ignore */ } return { ok: false, fixed: 0, bands: [], offloaded: true }; }
+  ctx.drawImage(fused.bitmap, 0, 0);
+  try { fused.bitmap.close(); } catch { /* ignore */ }
+  return { ok: true, fixed: fused.fixed, bands: fused.bands, offloaded: true };
+}
+
 async function repairSeams(cv: HTMLCanvasElement, task: SeamTask): Promise<void> {
-  const res = await paintScrambled(cv, task.img, { parts: task.parts, repair: true, threshold: SEAM_VISIBLE_SCORE }).catch(() => null);
+  const res = task.fusedSrc
+    ? await repairFusedSeam(cv, task)
+    : task.img
+      ? await paintScrambled(cv, task.img, { parts: task.parts, repair: true, threshold: SEAM_VISIBLE_SCORE }).catch(() => null)
+      : null;
   if (!res || !res.ok) return;
   const bandLines: string[] = [];
   let bands = 0;
@@ -452,6 +470,115 @@ const ReaderPageView = memo(function ReaderPageView({ page, ar, src, name, known
   );
 });
 
+/**
+ * 融合页：正文图由 Worker 直取字节一趟解码重组（decodeFusedPage），主线程不再先解码乱码图。
+ * 任何一步走不通（无 CORS 头/超时/HTTP 失败）就整页回落 <img> 老路（ReaderPageView，
+ * 含它那套重试与失败按钮），行为与融合前一致；CORS 类失败由 offload 按 host 拉黑，后续页不再试融合。
+ * 去条纹第二遍与 <img> 路共用 seam 队列：本组件留存未修复位图，开关关时直接重画它（不重取）。
+ */
+const ReaderFusedPage = memo(function ReaderFusedPage(props: {
+  page: number;
+  ar: number;
+  src: string;
+  name: string;
+  known: boolean;
+  parts: number;
+  repairOn: boolean;
+  single?: boolean;
+  /** 单页模式方向（next/prev/none）：透传给 wrap 的 data-dir，none 时不渲染属性走纯淡入 */
+  dirAttr?: string;
+  onReady: (page: number, w: number, h: number, src: string, el: HTMLElement) => void;
+  onLoad: (im: HTMLImageElement) => void;
+  onError: (e: React.SyntheticEvent<HTMLImageElement>) => void;
+  onRetry: (im: HTMLImageElement | null) => void;
+}) {
+  const { page, ar, src, name, known, parts, repairOn, single, dirAttr, onLoad, onError, onRetry } = props;
+  const readyRef = useRef(props.onReady);
+  readyRef.current = props.onReady;
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rawRef = useRef<ImageBitmap | null>(null);
+  const [useImg, setUseImg] = useState(false);
+
+  // 首遍：只重组不修复（与 <img> 路同一节奏），就绪收尾后把画布交给 seam 观察器排队二遍修复
+  useEffect(() => {
+    if (useImg) return;
+    let alive = true;
+    void (async () => {
+      const fused = await decodeFusedPage(src, parts, false).catch(() => null);
+      if (!alive) { try { fused?.bitmap.close(); } catch { /* ignore */ } return; }
+      const cv = canvasRef.current;
+      if (!fused || !cv) { setUseImg(true); return; }
+      rawRef.current?.close();
+      rawRef.current = fused.bitmap;
+      cv.width = fused.bitmap.width;
+      cv.height = fused.bitmap.height;
+      const ctx = cv.getContext("2d");
+      if (!ctx) { setUseImg(true); return; }
+      ctx.drawImage(fused.bitmap, 0, 0);
+      readyRef.current(page, fused.bitmap.width, fused.bitmap.height, src, cv);
+      if (!NO_SEAM) {
+        seamTasks.set(cv, { pageName: name, parts, fusedSrc: src });
+        const obs = ensureSeamObserver();
+        if (obs) obs.observe(cv); else enqueueSeam(cv);
+      }
+    })();
+    return () => { alive = false; };
+  }, [src, parts, name, page, useImg]);
+
+  // 去条纹开关切换：关 → 用留存的未修复位图重画（零网络）；开且还没修过 → 重新入队修复
+  useEffect(() => {
+    const cv = canvasRef.current;
+    const raw = rawRef.current;
+    if (!cv || !raw || useImg) return;
+    if (!repairOn) {
+      if (cv.dataset.seamRepaired === "1") {
+        const ctx = cv.getContext("2d");
+        if (ctx) ctx.drawImage(raw, 0, 0);
+        delete cv.dataset.seamRepaired;
+      }
+      return;
+    }
+    if (cv.dataset.seamRepaired !== "1") {
+      requestAnimationFrame(() => { if (canvasRef.current?.isConnected) enqueueSeam(canvasRef.current); });
+    }
+  }, [repairOn, useImg]);
+
+  useEffect(() => () => { rawRef.current?.close(); rawRef.current = null; }, []);
+
+  if (useImg) {
+    if (single) {
+      return (
+        <div className="jm-single-wrap" data-dir={dirAttr}>
+          <span className="loading-spinner" aria-hidden="true" />
+          <img className="jm-single" src={src} alt={name} crossOrigin="anonymous" loading="lazy" decoding="async"
+            onLoad={(e) => { onLoad(e.currentTarget); }}
+            onError={onError} />
+          <button type="button" className="jm-retry" onClick={(e) => {
+            e.stopPropagation();
+            onRetry(e.currentTarget.parentElement?.querySelector<HTMLImageElement>("img.jm-single") ?? null);
+          }}>加载失败 · 点按重试</button>
+        </div>
+      );
+    }
+    return <ReaderPageView page={page} ar={ar} src={src} name={name} known={known} onLoad={onLoad} onError={onError} onRetry={onRetry} />;
+  }
+  const canvas = <canvas ref={canvasRef} className={"scramble-canvas" + (single ? "" : " jm-page")} data-page={page} aria-label={name} />;
+  if (single) {
+    return (
+      <div className="jm-single-wrap" data-dir={dirAttr}>
+        <span className="loading-spinner" aria-hidden="true" />
+        {canvas}
+      </div>
+    );
+  }
+  return (
+    <figure className="jm-figure" id={"jm-pg-" + page} data-page={page} data-known={known ? "1" : undefined}
+      style={{ "--jm-ar": ar + "%" } as CSSProperties}>
+      {canvas}
+    </figure>
+  );
+});
+
 export default function ReaderPanel({
   albumId: albumIdProp, pages: pagesProp, title: titleProp, scrambleId: scrambleIdProp,
   onBack, meta, bookMeta, chapterName, chapterSort, onChapterChange, offline = false
@@ -545,6 +672,10 @@ export default function ReaderPanel({
   const seenPagesRef = useRef<Set<number>>(new Set());
   /** 最近几页的比例样本：本话估算值取它的中位数（判据见 core/readerWindow 的 chapterEstimate） */
   const ratioSamplesRef = useRef<number[]>([]);
+  /** 最近一次滚动计算的时刻（compute 时打）：估算比例刷新据此避开滚动中（见 learnRatio） */
+  const lastScrollAtRef = useRef(0);
+  /** 滚动中被推迟的估算刷新定时器句柄（停稳后统一刷，刷时走 keepAnchor 补偿） */
+  const estimateFlushTimerRef = useRef(0);
   /** 当前页检测函数：骨架→内容切换会改变高度，切完要重算一次，避免计数停在旧值 */
   const recomputeRef = useRef<(() => void) | null>(null);
   const recomputeRafRef = useRef(0);
@@ -785,21 +916,77 @@ export default function ReaderPanel({
   }, []);
 
   // 卸载时关掉重排 Worker（避开"阅读器退了、Worker 线程还在"的残留；下次进阅读器会按需重建）
-  useEffect(() => () => { shutdownScrambleWorker(); }, []);
+  useEffect(() => () => { stepSpringRef.current?.cancel(); shutdownScrambleWorker(); }, []);
 
 
   const loadedPage = useMemo(() => pages.find((p) => Number(p.page) === current) || pages[0], [pages, current]);
 
-  const jumpTo = useCallback((target: number) => {
+  // 单页方向滑入用：与上一页页码比较定方向；首次挂载与快速连点（<200ms）置 none 只淡入防堆积
+  const prevSinglePageRef = useRef<number | null>(null);
+  const lastSingleAtRef = useRef(0);
+  const [singleDir, setSingleDir] = useState<"none" | "next" | "prev">("none");
+  useEffect(() => {
+    if (mode !== "single" || !loadedPage) return;
+    const cur = Number(loadedPage.page);
+    const prev = prevSinglePageRef.current;
+    prevSinglePageRef.current = cur;
+    const now = Date.now();
+    const quick = now - lastSingleAtRef.current < 200;
+    lastSingleAtRef.current = now;
+    setSingleDir(prev === null || prev === cur || quick ? "none" : cur > prev ? "next" : "prev");
+  }, [mode, loadedPage?.page]);
+
+  /** ±1 页步进弹簧（键盘/控制条翻页）：进行中的一趟动画，新调用直接接管 */
+  const stepSpringRef = useRef<SpringAnimation | null>(null);
+  const cancelStepSpring = useCallback(() => {
+    stepSpringRef.current?.cancel();
+    stepSpringRef.current = null;
+  }, []);
+  /**
+   * 把滚动弹簧到目标页顶（±1 页步进专用）：从当前滚动位置带速度出发，收尾精确落位；
+   * 用户触摸/滚轮一接管立刻取消，绝不与手动滚动打架。找不到页元素返回 false 由调用方瞬时定位。
+   */
+  const springStepToPage = useCallback((p: number) => {
+    const hostInfo = resolveReaderScrollHost(rootRef.current);
+    const host = hostInfo.measured;
+    const el = document.getElementById("jm-pg-" + p);
+    if (!el) return false;
+    const hostRectTop = hostInfo.isWindow ? 0 : host.getBoundingClientRect().top;
+    const target = Math.min(
+      Math.max(scrollTopOf(hostInfo) + (el.getBoundingClientRect().top - hostRectTop), 0),
+      Math.max(0, host.scrollHeight - host.clientHeight),
+    );
+    const from = scrollTopOf(hostInfo);
+    cancelStepSpring();
+    const stopOnUser = () => cancelStepSpring();
+    const evs: Array<keyof WindowEventMap> = ["touchstart", "wheel"];
+    for (const ev of evs) window.addEventListener(ev, stopOnUser, { passive: true, once: true });
+    stepSpringRef.current = animateSpring({
+      from, to: target, stiffness: 170, damping: 24,
+      onUpdate: (x) => scrollToTopOf(hostInfo, x),
+      onComplete: () => {
+        for (const ev of evs) window.removeEventListener(ev, stopOnUser);
+        stepSpringRef.current = null;
+      },
+    });
+    return true;
+  }, [cancelStepSpring]);
+
+  const jumpTo = useCallback((target: number, opts?: { instant?: boolean }) => {
     const p = Math.min(Math.max(1, target), total);
     if (mode === "continuous") {
-      const el = document.getElementById("jm-pg-" + p);
-      el?.scrollIntoView({ block: "start" });
+      // ±1 页步进走弹簧（键盘/控制条翻页的惯性感）；浮标拖动等显式 instant 的走瞬时定位（跟手优先）
+      const stepped = !opts?.instant && Math.abs(p - currentRef.current) === 1 && !isLowFx() && springStepToPage(p);
+      if (!stepped) {
+        cancelStepSpring();
+        const el = document.getElementById("jm-pg-" + p);
+        el?.scrollIntoView({ block: "start" });
+      }
     }
     setCurrent(p);
     setJumpInput(String(p));
     // 只更新"当前是第几页"的临时状态：不写存储（章节内位置不做记录）
-  }, [mode, total]);
+  }, [mode, total, springStepToPage, cancelStepSpring]);
 
   // —— 浮标自动显隐（滚动/拖动/悬停唤起，静止 1.7s 后淡出）——
   //
@@ -829,7 +1016,7 @@ export default function ReaderPanel({
     if (scrubRaf.current) cancelAnimationFrame(scrubRaf.current);
     scrubRaf.current = requestAnimationFrame(() => {
       scrubRaf.current = 0;
-      jumpTo(page);
+      jumpTo(page, { instant: true }); // 拖动浮标必须跟手：弹簧会拖慢到位，这里保持瞬时跳页
     });
   }, [jumpTo]);
 
@@ -953,6 +1140,7 @@ export default function ReaderPanel({
       // "滚到底 ⇒ total" 条件第一帧就成立，计数器一进阅读器就跳到最后一页。
       // 骨架比例盒已经把高度撑起来了，这里再兜一道（短章节也不会误判）。
       if (host.scrollHeight < host.clientHeight * 1.2) return;
+      lastScrollAtRef.current = Date.now();
       // 阅读参考线：滚动视口（窗口或 overlay 容器）45% 高度处
       const lineY = (isWin ? 0 : host.getBoundingClientRect().top) + host.clientHeight * 0.45;
       let cur = 1;
@@ -1474,7 +1662,16 @@ export default function ReaderPanel({
 
   /** 换话/换源后回到顶部：窗口滚动与缓存中心 overlay 两种宿主都要处理 */
   function resetReaderScroll(): void {
+    stepSpringRef.current?.cancel();
+    stepSpringRef.current = null;
     scrollToTopOf(resolveReaderScrollHost(rootRef.current), 0);
+  }
+
+  /** 把当前本话估算比例刷到所有未就绪占位盒（learnRatio 与滚动停稳后的延迟刷新共用同一条路径） */
+  function applyEstimateToPlaceholders(): void {
+    rootRef.current?.querySelectorAll<HTMLElement>(".jm-figure:not([data-ready])").forEach((f) => {
+      f.style.setProperty("--jm-ar", arOf(Number(f.dataset.page || 0)) + "%");
+    });
   }
 
   /** 记住这一页的真实比例：同话后续页的骨架直接用它（比例没变就什么都不做） */
@@ -1484,10 +1681,14 @@ export default function ReaderPanel({
     //    滚出窗口卸载时高度塌陷、滚动位置被夹回去 → 读者"卡在某一页"（见 core/readerWindow）。
     const pct = ratioPct(img.naturalWidth, img.naturalHeight);
     if (pct === null) return;
+    learnFromPct(Number(img.dataset.page || 0), pct);
+  }
+
+  /** <img> 路径与融合路径（Worker 位图）共用：按页码+真实比例记账，本话估算该刷占位时照旧刷 */
+  function learnFromPct(pageNo: number, pct: number): void {
     // **每页自己的比例**：窗口化之后离屏页会被换成占位盒，占位盒得按"这一页自己的"比例撑高，
     // 否则滚过一页跨页大图/长图时，卸载瞬间高度换个值，下面的内容会"啪"地跳一下
     // （卸载是 React 渲染期发生的，绕过 keepAnchor，没有补偿机会）。
-    const pageNo = Number(img.dataset.page || 0);
     if (pageNo > 0) {
       pageRatioRef.current.set(pageNo, pct);
       seenPagesRef.current.add(pageNo);
@@ -1502,14 +1703,32 @@ export default function ReaderPanel({
     ratioRef.current = est;
     // 还没就绪的骨架同步换成新比例（跑在 keepAnchor 里，所以不会把读者顶走）。
     // 用 arOf 而不是直接用 pct：已经学过自己比例的那几页不能被本话的估算值覆盖掉。
-    rootRef.current?.querySelectorAll<HTMLElement>(".jm-figure:not([data-ready])").forEach((f) => {
-      f.style.setProperty("--jm-ar", arOf(Number(f.dataset.page || 0)) + "%");
-    });
+    // 滚动中例外：前沿占位盒集体涨缩会让刚滚到的页面当场伸缩（偶发滑动跳动的一个来源）——
+    // 推迟到滚动停稳后再统一刷（刷时同样走 keepAnchor）；新挂载的页走渲染时的 arOf，
+    // 本来就用最新估算，不受推迟影响。
+    if (Date.now() - lastScrollAtRef.current < 200) {
+      if (estimateFlushTimerRef.current) window.clearTimeout(estimateFlushTimerRef.current);
+      estimateFlushTimerRef.current = window.setTimeout(() => {
+        estimateFlushTimerRef.current = 0;
+        keepAnchor(applyEstimateToPlaceholders);
+      }, 220);
+      return;
+    }
+    applyEstimateToPlaceholders();
   }
 
   /** 某一页占位盒该用的比例：优先用这页学过的高度，没学过才用本话的估算比例 */
   function arOf(page: number): number {
     return pageRatioRef.current.get(page) ?? ratioRef.current;
+  }
+
+  /** 内容就绪后下一帧重算当前页（骨架→内容高度变了，页码要跟上） */
+  function scheduleRecompute(): void {
+    if (recomputeRafRef.current) return;
+    recomputeRafRef.current = requestAnimationFrame(() => {
+      recomputeRafRef.current = 0;
+      recomputeRef.current?.();
+    });
   }
 
   /** 内容就绪：比例盒骨架 → 自然高度（先补偿滚动，再在下一帧重算当前页） */
@@ -1521,17 +1740,39 @@ export default function ReaderPanel({
       const single = img.closest(".jm-single-wrap");
       if (single instanceof HTMLElement) single.dataset.ready = "1";
     });
-    if (recomputeRafRef.current) return;
-    recomputeRafRef.current = requestAnimationFrame(() => {
-      recomputeRafRef.current = 0;
-      recomputeRef.current?.();
+    scheduleRecompute();
+  }
+
+  /** 融合页就绪：与 markPageReady 同一收尾（图床记账+比例记账+切 data-ready+重算页码），尺寸由 Worker 回传 */
+  function markFusedReady(page: number, w: number, h: number, src: string, el: HTMLElement): void {
+    client.noteImageResult(src, true);
+    keepAnchor(() => {
+      const pct = ratioPct(w, h);
+      if (pct !== null) learnFromPct(page, pct);
+      const box = el.closest(".jm-figure, .jm-single-wrap");
+      if (box instanceof HTMLElement) box.dataset.ready = "1";
     });
+    scheduleRecompute();
   }
 
   function renderPage(p: ReadPage) {
+    const src = pageSrc(p);
+    const name = imageName(p);
+    const known = seenPagesRef.current.has(p.page);
+    // 融合路径（正文图 Worker 直取重组）：需重排的在线页首选——只解码一次、不经主线程乱码帧；
+    // 无 CORS/无 Worker/离线/已拉黑的页回落原来的 <img> 路（组件内失败自动切换，这里只决定首选）。
+    // 条数算法与 <img> 路共用同一把尺（name 即 <img> 的 alt，pageNameOf 的取值源）。
+    const parts = scrambleSliceCount(albumId, name);
+    if (!offline && parts >= 2 && pageNeedsUnscramble(src, albumId, scrambleId) && /^https?:/i.test(src) && offloadAvailable() && !fusedHostBlocked(src)) {
+      return (
+        <ReaderFusedPage key={String(p.page)} page={p.page} ar={arOf(p.page)} src={src} name={name}
+          known={known} parts={parts} repairOn={deseam}
+          onReady={markFusedReady} onLoad={onPageLoadStable} onError={onPageErrorStable} onRetry={onPageRetryStable} />
+      );
+    }
     return (
       <ReaderPageView key={String(p.page)} page={p.page} ar={arOf(p.page)}
-        src={pageSrc(p)} name={imageName(p)} known={seenPagesRef.current.has(p.page)}
+        src={src} name={name} known={known}
         onLoad={onPageLoadStable} onError={onPageErrorStable} onRetry={onPageRetryStable} />
     );
   }
@@ -1724,7 +1965,7 @@ export default function ReaderPanel({
           ))}
         </div>
         <div className="loading-box small">
-          <span className="loading-spinner" aria-hidden="true" />
+          <LottieLoader size={64} />
           <span className="muted">正在加载阅读数据…</span>
         </div>
         {overlays}
@@ -1734,22 +1975,34 @@ export default function ReaderPanel({
 
   if (mode === "single") {
     const page = loadedPage;
+    const singleSrc = page ? pageSrc(page) : "";
+    const singleName = page ? imageName(page) : "";
+    const singleParts = page ? scrambleSliceCount(albumId, singleName) : 0;
+    const useFusedSingle = !!page && !offline && singleParts >= 2 && pageNeedsUnscramble(singleSrc, albumId, scrambleId) && /^https?:/i.test(singleSrc) && offloadAvailable() && !fusedHostBlocked(singleSrc);
     return (
       <div className={"reader-wrap" + (chromeOn ? " chrome-on" : "")} ref={rootRef} onClick={onReaderTap}>
         {toolbar}
         <h2 className="reader-title">{title}</h2>
         {/* key 跟着页走：换页时转圈重新出现，不会沿用上一页的"已就绪"标记 */}
-        <div className="jm-single-wrap" key={stageGen + ":" + (page ? String(page.page) : "none")}>
-          <span className="loading-spinner" aria-hidden="true" />
-          {page && <img key={String(page.page)} className="jm-single" src={pageSrc(page)} alt={imageName(page)} crossOrigin="anonymous" loading="lazy" decoding="async"
-            onLoad={(e) => { onPageLoaded(e.currentTarget); }}
-            onError={onImgError} />}
-          <button type="button" className="jm-retry" onClick={(e) => {
-            e.stopPropagation();
-            const im = e.currentTarget.parentElement?.querySelector<HTMLImageElement>("img.jm-single");
-            if (im) resetPageImage(im);
-          }}>加载失败 · 点按重试</button>
-        </div>
+        {useFusedSingle && page ? (
+          <ReaderFusedPage key={stageGen + ":" + String(page.page)} single dirAttr={singleDir} page={page.page} ar={arOf(page.page)}
+            src={singleSrc} name={singleName} known={seenPagesRef.current.has(page.page)}
+            parts={singleParts} repairOn={deseam} onReady={markFusedReady}
+            onLoad={onPageLoaded} onError={onImgError}
+            onRetry={(im) => { if (im) resetPageImage(im); }} />
+        ) : (
+          <div className="jm-single-wrap" data-dir={singleDir} key={stageGen + ":" + (page ? String(page.page) : "none")}>
+            <span className="loading-spinner" aria-hidden="true" />
+            {page && <img key={String(page.page)} className="jm-single" src={pageSrc(page)} alt={imageName(page)} crossOrigin="anonymous" loading="lazy" decoding="async"
+              onLoad={(e) => { onPageLoaded(e.currentTarget); }}
+              onError={onImgError} />}
+            <button type="button" className="jm-retry" onClick={(e) => {
+              e.stopPropagation();
+              const im = e.currentTarget.parentElement?.querySelector<HTMLImageElement>("img.jm-single");
+              if (im) resetPageImage(im);
+            }}>加载失败 · 点按重试</button>
+          </div>
+        )}
 
         {overlays}
       </div>

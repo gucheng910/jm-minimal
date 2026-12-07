@@ -1,6 +1,6 @@
 import { registerPlugin } from "@capacitor/core";
 import { fetchWithTimeout } from "./fetchTimeout";
-import { BUILD_VARIANT, LOCAL_VERSION } from "./constants";
+import { BUILD_VARIANT, LOCAL_VERSION, UI_KEYS } from "./constants";
 import { pickApkAsset, pickIpaAsset } from "./updateAsset";
 import { hasPlugin, isIos, RELEASES_URL } from "./platform";
 import { isSkipped } from "./appVersion";
@@ -37,8 +37,27 @@ const API_URL = "https://api.github.com/repos/" + REPO + "/releases/latest";
  * 镜像只是 URL 前缀拼接（ghproxy 家族都是这个形式），下面两个在受限网络实测能取到文件。
  */
 export const MIRROR_PREFIXES = ["https://ghproxy.net/", "https://gh-proxy.com/"];
-/** 单通道等待上限：DownloadManager 失败一般 30s 左右返回，45s 够用又不会让用户干等 */
-export const CHANNEL_TIMEOUT_MS = 45000;
+/**
+ * 检查更新（api.github.com）的镜像顺序与下载通道故意分开：
+ * 实测（2026-12-12 本机网络）ghproxy.net 代理 api.github.com 返回 403，
+ * gh-proxy.com 代理同一地址却 200 / 1.9s；而下载大文件时反过来——
+ * ghproxy.net 能把 4MB APK 慢速传完，gh-proxy.com 却长期 0 字节停滞。
+ * 两个场景的可用性正好相反，共用一个顺序必然有一头踩死通道。
+ */
+const API_MIRROR_PREFIXES = ["https://gh-proxy.com/", "https://ghproxy.net/"];
+/** 下载进度停滞判定：连续这么久没有任何新字节，这一通道视为不通 */
+export const CHANNEL_STALL_MS = 20000;
+/** 单通道总时长上限：慢速但在持续下载的通道不被误杀（旧固定 45s 对慢镜像太短） */
+export const CHANNEL_MAX_MS = 15 * 60 * 1000;
+/** @deprecated 旧固定通道超时，已被 stall/max 两段式判定取代；保留导出兼容 */
+export const CHANNEL_TIMEOUT_MS = CHANNEL_STALL_MS;
+/** 上次成功下载用过的通道 label：下次更新先试它，省掉对死通道的整段等待 */
+function rememberedChannel(): string {
+  try { return localStorage.getItem(UI_KEYS.updateChannel) || ""; } catch { return ""; }
+}
+function rememberChannel(label: string): void {
+  try { localStorage.setItem(UI_KEYS.updateChannel, label); } catch { /* ignore */ }
+}
 
 export type NativeUpdPhase = "idle" | "checking" | "latest" | "available" | "downloading" | "ready" | "installing";
 
@@ -79,6 +98,8 @@ export interface NativeUpdSnapshot {
   pageUrl: string;
   /** 安卓：本机对应包的下载地址（modern / compat 用 BUILD_VARIANT 区分） */
   assetUrl: string;
+  /** 安卓安装包字节数（Release 资产的 size）：下载完成后核对完整性，拿不到为 0 */
+  assetSize: number;
   /** iOS：ipa 直链（拿不到就退化成打开发布页） */
   ipaUrl: string;
   /** 当前尝试的通道名（"直连" / "镜像 1"…），让"卡在哪一步"可见 */
@@ -92,12 +113,18 @@ export interface NativeUpdSnapshot {
 function downloadChannels(url: string): Array<{ label: string; url: string }> {
   const list = [{ label: "直连", url: url }];
   MIRROR_PREFIXES.forEach(function (p, i) { list.push({ label: "镜像 " + (i + 1), url: p + url }); });
+  // 上次可用的通道排到第一位：每个版本第一次试它即可，免去对死通道 20s+ 的停滞等待
+  const remembered = rememberedChannel();
+  if (remembered) {
+    const idx = list.findIndex((c) => c.label === remembered);
+    if (idx > 0) list.unshift(list.splice(idx, 1)[0]);
+  }
   return list;
 }
 
 interface UpdaterApi {
   download: (o: { url: string }) => Promise<{ ok: boolean }>;
-  status: () => Promise<{ done: boolean; failed?: boolean; fileSize?: number }>;
+  status: () => Promise<{ done: boolean; failed?: boolean; fileSize?: number; bytesDownloaded?: number; totalBytes?: number }>;
   install: () => Promise<void>;
 }
 /** 只在 Android 注册；iOS / Web 下是 null（见文件头） */
@@ -120,7 +147,7 @@ export function isNewer(latest: number[], cur: number[]): boolean {
 
 // ---- 状态（模块级真值 + 订阅） ----
 let snap: NativeUpdSnapshot = {
-  phase: "idle", version: "", notes: "", pageUrl: RELEASES_URL, assetUrl: "", ipaUrl: "",
+  phase: "idle", version: "", notes: "", pageUrl: RELEASES_URL, assetUrl: "", assetSize: 0, ipaUrl: "",
   channel: "", percent: -1, fileSize: 0, error: ""
 };
 const subs = new Set<(s: NativeUpdSnapshot) => void>();
@@ -193,15 +220,26 @@ export const nativeUpdate = {
     try {
       // 必须带超时：裸 fetch 在弱网下可能长期不落定，而上面 set({phase:"checking"}) 之后
       // 只有 catch 会复位 —— 一旦挂住，「检查更新」按钮就永久转圈，且不报错。
-      const res = await fetchWithTimeout(API_URL, {}, 15000);
-      if (!res.ok) throw new Error("http " + res.status);
-      const rel = await res.json();
+      // 通道：直连 → 镜像（顺序见 API_MIRROR_PREFIXES）。api.github.com 在国内网络
+      // 经常直连不通，只走直连时静默检查永远失败，用户就永远看不到更新提示。
+      const apiUrls = [API_URL].concat(API_MIRROR_PREFIXES.map((p) => p + API_URL));
+      let rel: { tag_name?: string; html_url?: string; body?: string; assets?: Array<{ name: string; browser_download_url: string; size?: number }> } | null = null;
+      let lastErr: unknown = null;
+      for (const apiUrl of apiUrls) {
+        try {
+          const res = await fetchWithTimeout(apiUrl, {}, 10000);
+          if (!res.ok) throw new Error("http " + res.status);
+          rel = await res.json();
+          break;
+        } catch (e) { lastErr = e; }
+      }
+      if (!rel) throw lastErr instanceof Error ? lastErr : new Error("检查更新失败");
       const tag = String(rel.tag_name || "");
       const latest = parseVersion(tag);
       if (latest.length === 0 || !isNewer(latest, parseVersion(LOCAL_VERSION))) {
         return set({ phase: "latest", error: "" });
       }
-      const assets: Array<{ name: string; browser_download_url: string }> = Array.isArray(rel.assets) ? rel.assets : [];
+      const assets: Array<{ name: string; browser_download_url: string; size?: number }> = Array.isArray(rel.assets) ? rel.assets : [];
       const version = tag.replace(/^v/i, "");
       const pageUrl = String(rel.html_url || RELEASES_URL);
       const notes = String(rel.body || "");
@@ -225,7 +263,7 @@ export const nativeUpdate = {
         // 静默检查里同样不留痕（同上：那是"我们自己的发布流程有问题"，不是用户的网络问题）。
         return set({ phase: "idle", version, pageUrl, notes, error: silent ? "" : "发布版里没有本机对应的安装包" });
       }
-      return set({ phase: "available", version, pageUrl, notes, assetUrl: asset.browser_download_url, error: "" });
+      return set({ phase: "available", version, pageUrl, notes, assetUrl: asset.browser_download_url, assetSize: Number(asset.size) || 0, error: "" });
     } catch (e) {
       const msg = String(e && (e as Error).message ? (e as Error).message : e).slice(0, 120);
       // 静默检查失败：清空 error（用户没问，就不该看到红色状态）。日志留一条便于真机排查。
@@ -234,7 +272,10 @@ export const nativeUpdate = {
     }
   },
 
-  /** 走一条通道：发起下载 → 轮询到结束（失败/超时都算这条通道不通） */
+  /** 走一条通道：发起下载 → 轮询到结束（失败/停滞/超时都算这条通道不通）。
+   *  判定按「进度」而不是固定总时长：慢镜像传 4MB 可能要一分多钟（实测 ghproxy.net
+   *  约 84KB/s），固定 45s 会把正在好好下载的通道误判为不通；反过来真死掉的通道
+   *  20s 没有任何新字节就换下一条，不让用户干等一个注定失败的通道。 */
   async runChannel(c: { label: string; url: string }): Promise<boolean> {
     if (!updater) return false;
     try {
@@ -242,13 +283,28 @@ export const nativeUpdate = {
     } catch {
       return false;
     }
+    const expected = snap.assetSize || 0;
     const t0 = Date.now();
-    while (isAlive() && Date.now() - t0 < CHANNEL_TIMEOUT_MS) {
+    let lastProgressAt = t0;
+    let lastProgress = -1;
+    while (isAlive()) {
       await new Promise(function (r) { window.setTimeout(r, 1000); });
-      let s: { done: boolean; failed?: boolean; fileSize?: number } | null = null;
+      let s: { done: boolean; failed?: boolean; fileSize?: number; bytesDownloaded?: number; totalBytes?: number } | null = null;
       try { s = await updater.status(); } catch { s = null; }
       if (s && typeof s.fileSize === "number" && s.fileSize > 0) set({ fileSize: s.fileSize });
-      if (s && s.done) return !s.failed;
+      // 进度信号：优先 DownloadManager 的 bytesDownloaded 列；没有时用目标文件长度兜底
+      const progress = s ? (typeof s.bytesDownloaded === "number" && s.bytesDownloaded > 0 ? s.bytesDownloaded : (s.fileSize || 0)) : 0;
+      if (progress > lastProgress) { lastProgress = progress; lastProgressAt = Date.now(); }
+      if (s && s.done) {
+        if (s.failed) return false;
+        // 完整性：文件字节数须与 Release 资产 size 对得上——经第三方镜像下载时
+        // 截断/错包的代价是装不上甚至装错包；对不上就当这条通道失败换下一条。
+        const finalSize = typeof s.fileSize === "number" && s.fileSize > 0 ? s.fileSize : progress;
+        if (expected > 0 && finalSize > 0 && finalSize !== expected) return false;
+        return true;
+      }
+      if (Date.now() - lastProgressAt > CHANNEL_STALL_MS) return false;
+      if (Date.now() - t0 > CHANNEL_MAX_MS) return false;
     }
     return false;
   },
@@ -256,8 +312,8 @@ export const nativeUpdate = {
   /** 下载安装包（直连 → 镜像 1 → 镜像 2）。iOS / 没有插件时走"交给浏览器"那条路 */
   async download(): Promise<NativeUpdSnapshot> {
     if (!snap.assetUrl || !updater) return set({ phase: "available" });
-    set({ phase: "downloading", percent: -1, channel: "直连", error: "" });
     const channels = downloadChannels(snap.assetUrl);
+    set({ phase: "downloading", percent: -1, channel: channels[0] ? channels[0].label : "", error: "" });
     for (let i = 0; i < channels.length; i++) {
       if (!isAlive()) return snap;
       const c = channels[i];
@@ -265,6 +321,7 @@ export const nativeUpdate = {
       if (i > 0) notice("直连下载不通，改走" + c.label + "…", "info");
       if (await nativeUpdate.runChannel(c)) {
         if (!isAlive()) return snap;
+        rememberChannel(c.label); // 下次更新先试这条，避免重复踩死通道
         return set({ phase: "ready", channel: "", percent: 100 });
       }
     }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { Suspense, lazy, useEffect, useRef, useState, useCallback } from "react";
 import type { FormEvent } from "react";
 import { App as CapApp } from "@capacitor/app";
 import type { PluginListenerHandle } from "@capacitor/core";
@@ -25,7 +25,8 @@ import ToastHost, { pushToast } from "./ui/toast";
 import UpdateDialog from "./ui/UpdateDialog";
 import { updateFlow } from "./core/updateFlow";import { openGate, startupReady } from "./core/startup";
 import { prewarmOnGate } from "./core/prewarm";
-import CacheCenter from "./ui/CacheCenter";
+// 缓存中心只在点开时才需要：懒加载移出首包（它含离线库管理的一整套界面逻辑）
+const CacheCenter = lazy(() => import("./ui/CacheCenter"));
 import AdMenuBanner from "./ui/AdMenuBanner";
 import UpdateSection from "./ui/UpdateSection";
 import DesktopUpdate from "./ui/DesktopUpdate";
@@ -34,11 +35,14 @@ import TosModal from "./ui/TosModal";
 import { REPO_URL, TOS_ACCEPTED_KEY } from "./core/tos";
 import { APP_VERSION, BUILD_VARIANT, FALLBACK_SHUNT_KEYS, LOCAL_VERSION, UI_KEYS } from "./core/constants";
 import { initialDark } from "./core/theme";
+import { applyAppearance, loadAppearance } from "./core/appearance";
 import { openExternal } from "./core/openExternal";
 import LibPage from "./ui/LibPage";
 import TagBlockSetting from "./ui/TagBlockSetting";
 import DnsGuide from "./ui/DnsGuide";
-import CustomUiPage from "./ui/CustomUiPage";
+// 自定义 UI 编辑器同理懒加载：它拖着画布拖拽/落点计算那条最重的非首屏代码链，
+// 不该让每个只想看漫画的用户在启动时先把编辑器的 JS 解析完
+const CustomUiPage = lazy(() => import("./ui/CustomUiPage"));
 import { ThemeScaleEntry } from "./ui/ThemeScalePanel";
 import type { DailyPayload, MemberInfo, PaymentPayload, SettingConfig } from "./core/types";
 
@@ -232,6 +236,7 @@ export default function App() {
       if (dark) document.documentElement.setAttribute("data-theme", "dark");
       else document.documentElement.removeAttribute("data-theme");
       localStorage.setItem(UI_KEYS.theme, dark ? "dark" : "light");
+      applyAppearance(loadAppearance()); // 配色按当前明暗重新派生注入（预设亮/暗各一套、自定义由亮种子生成暗种子）
       /**
        * 主题色同步（v3.17）——index.html 那条 `<meta name="theme-color">` 决定状态栏 /
        * 浏览器外框的颜色，它以前是**两条按系统 prefers-color-scheme 生效**的 meta，
@@ -783,7 +788,7 @@ export default function App() {
   async function autoPickBest(): Promise<string> {
     patch({ busy: true, error: "", msg: "" });
     try {
-      const ok = await client.autoSelectBest();
+      const ok = await client.autoSelectBest(true); // 手动测速必须真跑：新鲜记忆节流只挡冷启动的后台重复探测
       await reloadConfig();
       let host = "";
       try { host = client.apiBase ? new URL(client.apiBase).host : ""; } catch { host = ""; }
@@ -1166,7 +1171,7 @@ export default function App() {
         onPickLine={handleLineChange}
         onAutoTest={autoPickBest}
       />
-      {cacheAnim.mounted && <CacheCenter onClose={() => setShowCache(false)} entering={cacheAnim.entering} closing={cacheAnim.closing} />}
+      {cacheAnim.mounted && (<Suspense fallback={null}><CacheCenter onClose={() => setShowCache(false)} entering={cacheAnim.entering} closing={cacheAnim.closing} /></Suspense>)}
       {libAnim.mounted && libPanel && (
         <LibPage
           kind={libPanel}
@@ -1193,6 +1198,7 @@ export default function App() {
       <UpdateDialog ready={!ageGate} />
       <TosModal open={tosOpen} requireWait={!tosAccepted} onAccept={acceptTos} />
       {customUiAnim.mounted && (
+        <Suspense fallback={null}>
         <CustomUiPage
           open
           initialPage={customUi.tab}
@@ -1200,6 +1206,7 @@ export default function App() {
           closing={customUiAnim.closing}
           onClose={() => setCustomUi((s) => ({ ...s, open: false }))}
         />
+        </Suspense>
       )}
       {/* 缓存中心打开时确认页不抽走，只压到它下面当背板：缓存中心是淡入淡出的，
           抽走会让后面的主页在过渡期间露出来（真机反馈"打开和关闭都要跳过一下主页"） */}

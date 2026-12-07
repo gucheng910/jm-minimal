@@ -122,7 +122,13 @@ export default function SearchFeed({
             onLoadMore={onLoadMore}
             /* 搜索特有的空态：骨架之后、网格之前 */
             empty={!busy && !error && items.length === 0
-              ? <p className="muted sr-empty">没有找到相关漫画</p>
+              ? (
+                <div className="state-box">
+                  <div className="state-ico" aria-hidden="true">🔍</div>
+                  <p className="state-title">没有找到相关漫画</p>
+                  <p className="state-desc">换个关键词，或者到分类 / 排行里逛逛</p>
+                </div>
+              )
               : null}
           />
 

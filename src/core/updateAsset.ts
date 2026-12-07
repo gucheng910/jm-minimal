@@ -5,6 +5,8 @@
 export interface UpdateAsset {
   name: string;
   browser_download_url: string;
+  /** GitHub Release 资产字节数：更新完整性核对用，旧数据/手造数据可能没有 */
+  size?: number;
 }
 
 /**

@@ -13,6 +13,8 @@
 
 /** 列表身份 → 纵向滚动位置（px） */
 const store = new Map<string, number>();
+/** 列表身份 → 已加载到的页数（深位置恢复要先补载到同一页高度，单独记页数而不是从像素反推） */
+const pageStore = new Map<string, number>();
 
 /** 记下某个列表的位置（px）。key 为空则忽略。 */
 export function rememberListY(key: string, y: number): void {
@@ -30,9 +32,23 @@ export function recallListY(key: string): number {
 /** 忘掉某个列表的位置（列表内容被整体替换、或用户主动要求回顶时用） */
 export function forgetListY(key: string): void {
   store.delete(key);
+  pageStore.delete(key);
+}
+
+/** 记下某个列表已加载到的页数（恢复时按它补载；没记过 = 1） */
+export function rememberListPage(key: string, page: number): void {
+  if (!key || !Number.isFinite(page) || page < 1) return;
+  pageStore.set(key, Math.floor(page));
+}
+
+/** 取回某个列表的页数；没记过 = 1（只有第一页） */
+export function recallListPage(key: string): number {
+  if (!key) return 1;
+  return pageStore.get(key) ?? 1;
 }
 
 /** 测试用：清空全部记忆 */
 export function clearListScrollMemory(): void {
   store.clear();
+  pageStore.clear();
 }

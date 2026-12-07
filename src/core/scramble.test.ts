@@ -3,6 +3,7 @@ import { describe, it, expect } from "vitest";
 import {
   measureSeamBands,
   measureSeamDetail,
+  pageNeedsUnscramble,
   smoothSeams,
   SEAM_VISIBLE_SCORE
 } from "./scramble";
@@ -24,6 +25,23 @@ import {
  *
  * 这里用一个 Uint8ClampedArray 冒充 canvas，与真实 getImageData 的 8bit 取整一致。
  */
+
+describe("pageNeedsUnscramble：融合路径与 <img> 路径共用同一判定", () => {
+  it("正常专辑（id >= scramble_id）且非 gif → 需要重排", () => {
+    expect(pageNeedsUnscramble("https://img.test/media/photos/300000/00001.webp", "350000", "268850")).toBe(true);
+  });
+
+  it("早于 scramble_id 的老专辑是整图 → 不需要", () => {
+    expect(pageNeedsUnscramble("https://img.test/media/photos/100000/00001.webp", "100000", "268850")).toBe(false);
+  });
+
+  it("gif 不切块；scramble_id 缺失时一律不需要（与 needsUnscramble 旧行为逐字一致）", () => {
+    expect(pageNeedsUnscramble("https://img.test/x/1.gif", "350000", "268850")).toBe(false);
+    expect(pageNeedsUnscramble("https://img.test/x/1.webp", "350000", "")).toBe(false);
+    expect(pageNeedsUnscramble("https://img.test/x/1.webp", "350000", undefined)).toBe(false);
+    expect(pageNeedsUnscramble("https://img.test/x/1.webp", "350000", null)).toBe(false);
+  });
+});
 
 const W = 256;
 const H = 240;

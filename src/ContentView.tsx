@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBackHandler } from "./hooks/useBackHandler";
 import { useRestoreListScroll } from "./hooks/useRestoreListScroll";
-import { forgetListY, rememberListY } from "./core/listScroll";
+import { forgetListY, recallListPage, rememberListPage, rememberListY } from "./core/listScroll";
 import { navTransition } from "./core/viewTransition";
+import { isLowFx } from "./core/lowfx";
 import { emit, on } from "./core/bus";
 import { client } from "./core/api";
 import ReaderPanel from "./Reader";
@@ -194,6 +195,13 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     };
   }, [mode, pageMode]);
 
+  // 页数记忆（与像素位置同一把锁）：切 tab 重挂载后列表只回第一页，光有像素位置滚不到——
+  // 恢复前要先把页数补齐到离开时那一页（见下方 useRestoreListScroll 的 onNeedMore）。
+  // 详情往返不卸载 ContentView、feed 状态还在，这条是无操作；切 tab/冷启动重挂载才生效。
+  useEffect(() => { rememberListPage("home", home.page); }, [home.page]);
+  useEffect(() => { rememberListPage("categories", cat.page); }, [cat.page]);
+  useEffect(() => { rememberListPage("search", search.page); }, [search.page]);
+
   /**
    * mode 回到 home 时恢复列表位置。
    *
@@ -201,7 +209,16 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
    * `scrollTo` 会被截断；原实现只补到 400ms，真机慢一点就三次全落空 → 停在顶部。
    * 现在的策略见 hooks/useRestoreListScroll（等高度够了再滚 + 守 8s + 用户一动手就放弃）。
    */
-  useRestoreListScroll(mode === "home", pageMode);
+  useRestoreListScroll(mode === "home", pageMode, {
+    onNeedMore: () => {
+      // 高度不够 = 还没补载到离开时那一页：触发当前列表的下一页（各 feed 自带 busy/hasMore 守卫）。
+      // 已到记忆页数、没有下一页、或正在加载时返回 false，恢复逻辑继续等高度（8s 窗口耗尽放弃）。
+      const feed = pageMode === "categories" ? cat : pageMode === "search" ? search : home;
+      if (!feed.hasMore || feed.busy || feed.page >= recallListPage(pageMode)) return false;
+      feed.loadMore();
+      return true;
+    },
+  });
 
   /**
    * 切 tab / 离开列表之前，外壳会先发这个事件（App 的 navTo / 返回键 / 收藏浮层）。
@@ -308,6 +325,17 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
       // 栈空 = 回到底层列表
       if (lastDetail(st) || modeRef.current === "detail") {
         // 之前展示的是详情 → 整屏反向推拉（详情页右移滑出，列表页回到原位并恢复滚动）
+        // 共享元素返回：给底层列表中对应卡片的封面框补同名（详情头图的命名在卸载前一直在）；900ms 后清除
+        try {
+          const aid = (popped as { snap?: { id?: unknown } }).snap?.id;
+          if (aid !== undefined && aid !== null && !isLowFx() && "startViewTransition" in document) {
+            const box = document.querySelector<HTMLElement>('[data-album-id="' + String(aid) + '"] .thumb-box');
+            if (box) {
+              box.style.setProperty("view-transition-name", "jm-cover");
+              window.setTimeout(() => { box.style.setProperty("view-transition-name", ""); }, 900);
+            }
+          }
+        } catch { /* ignore */ }
         navTransition("pop", () => {
           album.set(null);
           album.leave(); // 作废仍在执行的详情请求（防止回包干扰滚动恢复）

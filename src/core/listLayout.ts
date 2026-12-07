@@ -73,12 +73,23 @@ export const LIST_COLUMN_OPTIONS: ReadonlyArray<{ value: ListColumns; label: str
  *   处理办法不是"读的时候偷偷忽略"，而是**面板上不显示**（`listColumnsClass` 也返回空串）——
  *   "面板上看得见的 == 读出来生效的"，与详情页的 `formsFor` 是同一条纪律。
  */
-export type ListCardForm = "poster" | "overlay" | "row";
+export type ListCardForm = "poster" | "overlay" | "row" | "large" | "text";
 
 export const LIST_FORM_OPTIONS: ReadonlyArray<{ value: ListCardForm; label: string; hint: string }> = [
   { value: "poster", label: "海报", hint: "封面在上、文字在下（与现在一致）" },
   { value: "overlay", label: "封面压字", hint: "标题压在封面底部：省掉封面下面那一行，一屏能多放一行" },
-  { value: "row", label: "单列行", hint: "封面在左、文字在右的一整行；此时「每行列数」不生效" }
+  { value: "row", label: "单列行", hint: "封面在左、文字在右的一整行；此时「每行列数」不生效" },
+  { value: "large", label: "大封面", hint: "封面占满卡片宽度大图展示，标题在下；列数照常生效，选 2 列最有海报感" },
+  { value: "text", label: "文字卡", hint: "不显示封面，只留标题与副标题（极简、省流量；弱网下最快）" }
+];
+
+/** 敏感封面处理：命中服务端标签屏蔽词的专辑，封面自动模糊/灰度（长按封面临时看清） */
+export type CoverTreatment = "off" | "blur" | "gray";
+
+export const COVER_TREATMENT_OPTIONS: ReadonlyArray<{ value: CoverTreatment; label: string; hint: string }> = [
+  { value: "off", label: "不处理", hint: "与现在一致（默认）" },
+  { value: "blur", label: "模糊", hint: "命中屏蔽标签的封面自动模糊，长按封面看清 3 秒" },
+  { value: "gray", label: "灰度", hint: "命中屏蔽标签的封面转灰度，长按看清 3 秒" },
 ];
 
 // ────────────────────────────────────────────────
@@ -94,7 +105,11 @@ export const LIST_TITLE_OPTIONS: ReadonlyArray<{ value: ListTitleLines; label: s
 
 /** 形态 → 网格容器上的类名（默认形态**不加类** ⇒ 与改造前逐字一致） */
 export function listFormClass(cfg: ListLayoutConfig): string {
-  return cfg.form === "overlay" ? "form-overlay" : cfg.form === "row" ? "form-row" : "";
+  return cfg.form === "overlay" ? "form-overlay"
+    : cfg.form === "row" ? "form-row"
+    : cfg.form === "large" ? "form-large"
+    : cfg.form === "text" ? "form-text"
+    : "";
 }
 
 /** 标题行数 → 类名（默认 2 行**不加类**） */
@@ -116,10 +131,12 @@ export interface ListLayoutConfig {
   fields: ListFieldId[];
   hidden: ListFieldId[];
   columns: ListColumns;
-  /** 卡片形态（v3.14） */
+  /** 卡片形态（v3.14；large/text 为后续扩档） */
   form: ListCardForm;
   /** 标题最多几行（v3.14） */
   titleLines: ListTitleLines;
+  /** 敏感封面处理（命中服务端标签屏蔽词时模糊/灰度；默认不处理） */
+  coverTreatment: CoverTreatment;
 }
 
 /**
@@ -138,6 +155,7 @@ export const DEFAULT_LIST_LAYOUT: ListLayoutConfig = {
   hidden: [],
   columns: "auto",               // 与今天"纯靠断点"逐字一致
   form: "poster",                // 与今天"封面在上、文字在下"逐字一致
+  coverTreatment: "off",        // 与今天"封面原样显示"逐字一致
   titleLines: 2                  // 与今天 CSS 里写死的 -webkit-line-clamp: 2 逐字一致
 };
 
@@ -164,13 +182,25 @@ export function normalizeListLayout(raw: unknown): ListLayoutConfig {
     // 列数非法（老版本没有这个字段 / 被改坏）→ 回自适应，而不是渲染出个 0 列网格
     columns: src.columns === 2 || src.columns === 3 ? src.columns : "auto",
     form: pickForm(src.form),
+    coverTreatment: pickTreatment(src.coverTreatment),
     titleLines: src.titleLines === 1 ? 1 : 2
   };
 }
 
 /** 形态自愈：非法值回 `poster`（= 改造前的行为），而不是回某个"看起来更现代"的档位 */
 function pickForm(v: unknown): ListCardForm {
-  return v === "overlay" || v === "row" || v === "poster" ? v : "poster";
+  return v === "overlay" || v === "row" || v === "large" || v === "text" || v === "poster" ? v : "poster";
+}
+
+/** 封面处理档位自愈：非法值回 off（改造前行为） */
+function pickTreatment(v: unknown): CoverTreatment {
+  return v === "blur" || v === "gray" ? v : "off";
+}
+
+/** 设封面处理档位（值没变原样返回，省一次渲染+落盘） */
+export function setCoverTreatment(cfg: ListLayoutConfig, v: CoverTreatment): ListLayoutConfig {
+  if (cfg.coverTreatment === v) return cfg;
+  return normalizeListLayout({ ...cfg, coverTreatment: v });
 }
 
 // ────────────────────────────────────────────────

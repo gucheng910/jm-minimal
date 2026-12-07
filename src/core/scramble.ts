@@ -33,11 +33,16 @@ export function scrambleSliceCount(albumId: number | string, pageName: string): 
   return counts[code] ?? 10;
 }
 
-/** 这一页需不需要重排（gif 不切块；早于 scramble_id 的老专辑是整图） */
-export function needsUnscramble(img: HTMLImageElement, albumId: number | string, scrambleId?: number | string): boolean {
+/** 这一页需不需要重排（gif 不切块；早于 scramble_id 的老专辑是整图）；判定不依赖 DOM，
+ *  <img> 路径（needsUnscramble）与融合路径（Worker 直取字节）共用同一把尺，免得两条路判断走偏 */
+export function pageNeedsUnscramble(url: string, albumId: number | string, scrambleId?: number | string | null): boolean {
   if (scrambleId === undefined || scrambleId === null || scrambleId === "") return false;
-  if (img.src.includes(".gif")) return false;
+  if (url.includes(".gif")) return false;
   return !(parseInt(String(albumId), 10) < parseInt(String(scrambleId), 10));
+}
+
+export function needsUnscramble(img: HTMLImageElement, albumId: number | string, scrambleId?: number | string): boolean {
+  return pageNeedsUnscramble(img.src, albumId, scrambleId);
 }
 
 /** 建一张用于显示的 canvas（尺寸=原图；是否 CPU 侧由调用方决定） */

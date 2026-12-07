@@ -67,3 +67,37 @@ function normalizeTagBlock(s: TagBlockState): TagBlockState {
     lock_reason: String(s?.lock_reason || "")
   };
 }
+
+// —— 本地缓存：把服务端 saved_tags 存一份在本地，供列表封面处理即时判定（不等设置页打开） ——
+const LS_BLOCKED_CACHE = "jmclient.tagBlocked.v1";
+let cachedBlockedWords: string[] | null = null;
+
+/** 服务端返回/提交后调用：同步本地缓存（设置页拉取与提交两处接线） */
+export function cacheBlockedTags(tags: string[]): void {
+  cachedBlockedWords = tags.slice(0, 500);
+  try { localStorage.setItem(LS_BLOCKED_CACHE, JSON.stringify(cachedBlockedWords)); } catch { /* ignore */ }
+}
+
+/** 取本地缓存的屏蔽词（会话内只读一次盘，之后走内存；从未打开过设置页则为空） */
+export function loadBlockedTags(): string[] {
+  if (cachedBlockedWords) return cachedBlockedWords;
+  try {
+    const raw = localStorage.getItem(LS_BLOCKED_CACHE);
+    const parsed = raw ? JSON.parse(raw) : [];
+    cachedBlockedWords = Array.isArray(parsed) ? parsed.filter((w): w is string => typeof w === "string").slice(0, 500) : [];
+  } catch {
+    cachedBlockedWords = [];
+  }
+  return cachedBlockedWords;
+}
+
+/** 作品是否命中屏蔽词（标题 + 标签文本包含任一屏蔽词，大小写不敏感） */
+export function albumMatchesBlocked(album: { name?: string; tags?: unknown }, words: string[]): boolean {
+  if (!words.length) return false;
+  const tagText = Array.isArray(album.tags) ? album.tags.join(" ") : "";
+  const hay = ((album.name || "") + " " + tagText).toLowerCase();
+  return words.some((w) => {
+    const t = w.trim().toLowerCase();
+    return t.length > 0 && hay.includes(t);
+  });
+}

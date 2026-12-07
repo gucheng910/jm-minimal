@@ -34,6 +34,7 @@ import { bookIdOf, isSeriesWork, visibleChapters } from "../core/series";
 import { chapterLabel } from "../core/offlineMeta";
 import { scanCachedChapters } from "../core/offline";
 import { fmtCount, fmtDate } from "../core/fmt";
+import { isLowFx } from "../core/lowfx";
 import { on } from "../core/bus";
 import {
   DETAIL_NODE_META,
@@ -243,6 +244,49 @@ export default function AlbumDetail({
   /** 收起动画播完前保持 line-clamp 解除，否则文字会先跳回 2 行再收框 */
   const descAnim = useSheetTransition(descOpen, 240);
   const descRef = useRef<HTMLParagraphElement | null>(null);
+  const coverImgRef = useRef<HTMLImageElement | null>(null);
+
+  // 共享元素：头图命名（与列表卡片同一名字，View Transition 期间 morph）。
+  // 命名常驻到卸载——push 时新快照、pop 时旧快照都靠它；无 VT/低配时跳过（命名本身无开销，但省得白触发快照配对）。
+  useEffect(() => {
+    if (isLowFx()) return;
+    const el = coverImgRef.current;
+    if (!el) return;
+    try {
+      if (!("startViewTransition" in document)) return;
+      el.style.setProperty("view-transition-name", "jm-cover");
+      return () => { el.style.setProperty("view-transition-name", ""); };
+    } catch { /* ignore */ }
+  }, [detail.id]);
+
+  // 头图视差：滚动时封面以 0.32 倍速下移 + 微放大（只动 transform，rAF 合并；transform 在 scrollY=0 时必为空，不干扰共享元素捕获）
+  useEffect(() => {
+    if (isLowFx()) return;
+    if (typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    let raf = 0;
+    const apply = () => {
+      raf = 0;
+      const img = coverImgRef.current;
+      if (!img || !img.isConnected) return;
+      const y = window.scrollY;
+      const boxH = img.parentElement?.clientHeight || 0;
+      if (!boxH || y <= 0) {
+        if (img.style.transform) img.style.transform = "";
+        return;
+      }
+      const ty = Math.min(y * 0.32, Math.round(boxH * 0.28));
+      img.style.transform = ty > 0.5 ? "translateY(" + ty + "px) scale(1.08)" : "";
+    };
+    const onScroll = () => { if (!raf) raf = requestAnimationFrame(apply); };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    apply();
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      if (raf) cancelAnimationFrame(raf);
+      const img = coverImgRef.current;
+      if (img) img.style.transform = "";
+    };
+  }, [detail.id]);
 
   /**
    * 展示编排。初值同步读（不放在 effect 里）——否则首帧会用默认版面渲染一次再跳成用户版面。
@@ -544,6 +588,7 @@ export default function AlbumDetail({
         {b.gap}
         {coverUrl && (
           <img
+            ref={coverImgRef}
             className="d-cover"
             src={coverUrl}
             alt={detail.name}
@@ -664,6 +709,7 @@ export default function AlbumDetail({
       // `data-drag-list`（仅编辑态）：主视觉左右两栏的**容器**，内嵌拖拽靠它反查列表。
       // `ed-open` 同理只在编辑态加：选中主视觉内部的槽位时，内层描边才显形（降噪）。
       <div className={"d-hero" + (heroOpen ? " ed-open" : "")} {...listAttr}>
+        {coverUrl && <img className="d-hero-ambient" src={coverUrl} alt="" aria-hidden="true" loading="lazy" decoding="async" />}
         {visibleHeroSlots(layout).map((s) => <Fragment key={s}>{heroSlotNodes[s]}</Fragment>)}
       </div>
     ),

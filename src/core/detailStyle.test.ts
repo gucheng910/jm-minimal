@@ -43,7 +43,7 @@ import { UI_KEYS } from "./constants";
 describe("默认值契约", () => {
   it("默认配置 = 当前实装的观感（不改设置的用户看到的就是它）", () => {
     expect(DEFAULT_DETAIL_STYLE).toEqual({
-      version: 3, cover: 120, title: 16, desc: 2, descAll: false, density: "normal", radius: "md",
+      version: 3, cover: 144, title: 20, desc: 2, descAll: false, density: "normal", radius: "md",
       // v3 的新键：默认值逐个等于现状 CSS 里的实际值（v3.4 删掉了 noticeSize，见 core/detailStyle）
       tagSize: 12, actorSize: "md", actionPadY: 14, actionFont: 14,
       tabGap: 18, chapFont: 14, statFont: 11, factFont: 12, descFont: 14, descLine: 1.7,
@@ -134,15 +134,15 @@ describe("detailStyleAttrs（只输出非默认项）", () => {
 });
 
 describe("内联样式（数值项的几何出口）", () => {
-  it("封面：3:4 等比，高 = 宽 × 4/3 取整（默认 120×160，与 v1 三档 80×107 / 140×187 同算法）", () => {
+  it("封面：3:4 等比，高 = 宽 × 4/3 取整（默认 144×192，与 v1 三档 80×107 / 140×187 同算法）", () => {
     expect(coverBoxStyle(setDetailStyle(DEFAULT_DETAIL_STYLE, "cover", 80))).toEqual({ width: 80, height: 107 });
-    expect(coverBoxStyle(setDetailStyle(DEFAULT_DETAIL_STYLE, "cover", 120))).toBeUndefined();
+    expect(coverBoxStyle(setDetailStyle(DEFAULT_DETAIL_STYLE, "cover", 144))).toBeUndefined();
     expect(coverBoxStyle(setDetailStyle(DEFAULT_DETAIL_STYLE, "cover", 140))).toEqual({ width: 140, height: 187 });
     expect(coverBoxStyle(setDetailStyle(DEFAULT_DETAIL_STYLE, "cover", 200))).toEqual({ width: 200, height: 267 });
   });
 
   it("标题：只给字号", () => {
-    expect(titleStyle(setDetailStyle(DEFAULT_DETAIL_STYLE, "title", 20))).toEqual({ fontSize: 20 });
+    expect(titleStyle(setDetailStyle(DEFAULT_DETAIL_STYLE, "title", 24))).toEqual({ fontSize: 24 });
   });
 
   it("简介：clamp 与折叠高度必须一起给（只给一个会切字）", () => {
@@ -225,14 +225,14 @@ describe("持久化", () => {
 
   it("v1 存量数据读出来就是迁移后的 v2", () => {
     localStorage.setItem(UI_KEYS.detailStyle, JSON.stringify({ version: 1, cover: "l", title: "m", desc: "all", density: "normal", radius: "md" }));
-    expect(loadDetailStyle()).toEqual({ ...DEFAULT_DETAIL_STYLE, cover: 140, descAll: true });
+    expect(loadDetailStyle()).toEqual({ ...DEFAULT_DETAIL_STYLE, cover: 140, title: 16, descAll: true });
     localStorage.removeItem(UI_KEYS.detailStyle);
   });
 });
 
 describe("变更（纯函数）", () => {
   it("没变时返回同一个引用（不白白重渲染）", () => {
-    expect(setDetailStyle(DEFAULT_DETAIL_STYLE, "cover", 120)).toBe(DEFAULT_DETAIL_STYLE);
+    expect(setDetailStyle(DEFAULT_DETAIL_STYLE, "cover", 144)).toBe(DEFAULT_DETAIL_STYLE);
     expect(resetDetailStyleKey(DEFAULT_DETAIL_STYLE, "cover")).toBe(DEFAULT_DETAIL_STYLE);
   });
 

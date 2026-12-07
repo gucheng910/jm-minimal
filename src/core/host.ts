@@ -1,4 +1,4 @@
-import { HOST_KEY_SECRET, HOST_URLS, UI_KEYS } from "./constants";
+import { AUTO_SELECT_TTL_MS, FALLBACK_JM3_SERVER, HOST_KEY_SECRET, HOST_URLS, UI_KEYS } from "./constants";
 import { aesEcbDecrypt, md5Hex } from "./crypto";
 import { fetchWithTimeout } from "./fetchTimeout";
 import type { HostConfig } from "./types";
@@ -31,21 +31,41 @@ export async function loadHostConfig(): Promise<HostConfig> {
   const cached = readHostCache();
   // 新鲜缓存直接使用（冷启动无需等待 host 文件网络往返）
   if (cached && Date.now() - cached.ts < HOST_TTL_MS) return cached.cfg;
+  // 三条镜像（香港 / 新加坡 / 北京）**并行竞速**，谁先拿到完整响应并解密成功用谁。
+  // 原来是串行：第一条不可达就白等满 6s 超时、第二条同样慢时再等 6s，
+  // 冷启动（无缓存）最坏要等 18s 才轮到第三条。文件只有 ~450B，
+  // 同时发三条的流量代价可以忽略；落败的请求各自有 6s 超时自己收尾。
   const errors: string[] = [];
-  for (const url of HOST_URLS) {
-    try {
-      const resp = await fetchWithTimeout(url, { cache: "no-store" }, 6000);
-      if (!resp.ok) throw new Error("http " + resp.status);
-      const cfg = parseHostText(await resp.text());
-      writeHostCache(cfg);
-      return cfg;
-    } catch (err) {
-      errors.push(String(err));
+  const cfg = await new Promise<HostConfig | null>((resolve) => {
+    let left = HOST_URLS.length;
+    let settled = false;
+    for (const url of HOST_URLS) {
+      void (async () => {
+        try {
+          const resp = await fetchWithTimeout(url, { cache: "no-store" }, 6000);
+          if (!resp.ok) throw new Error("http " + resp.status);
+          const parsed = parseHostText(await resp.text());
+          if (settled) return;
+          settled = true;
+          writeHostCache(parsed);
+          resolve(parsed);
+        } catch (err) {
+          if (settled) return;
+          errors.push(String(err));
+          left -= 1;
+          if (left === 0) { settled = true; resolve(null); }
+        }
+      })();
     }
-  }
+  });
+  if (cfg) return cfg;
   // 全部网络失败时回退到本地缓存（即使过期也比不可用强）
   if (cached) return cached.cfg;
-  throw new Error("无法取得线路表: " + errors.join(" | "));
+  // 全新安装 + 线路表镜像全部够不到：回落到内置的线路表快照（见 constants 的
+  // FALLBACK_JM3_SERVER）。不写缓存——下次冷启动还会先试在线线路表，网络恢复后
+  // 自动切回实时表。拿着可能过期的域名启动，也好过直接死在门口。
+  void errors;
+  return { Setting: [], Server: [], jm3_Server: FALLBACK_JM3_SERVER };
 }
 
 export function chooseLine(host: HostConfig, excludeName = "線路5"): string {
@@ -90,4 +110,32 @@ export async function pickLiveLine(candidates: string[], timeoutMs = 4000): Prom
         });
     }
   });
+}
+
+/**
+ * 网络出口指纹：向当前线路的 Cloudflare /cdn-cgi/trace 取出口 IP 再哈希
+ *（借鉴 Hentai-Park：最优线路/图源按「网络指纹」缓存——同一出口就一直复用，
+ * 换网（WiFi/流量切换）指纹一变立刻重测，不依赖固定时长 TTL 的反复试错）。
+ * 只在本机做哈希后比较，不上传、不外存明文 IP；取不到（线路不是 CF 前置 /
+ * trace 不可达）返回空串，调用方回落到 TTL 判据，行为与没有指纹时一致。
+ */
+export async function fetchNetworkFingerprint(hostOrBase: string): Promise<string> {
+  const host = String(hostOrBase || "").replace(/^https?:\/\//, "").split("/")[0];
+  if (!host) return "";
+  try {
+    const resp = await fetchWithTimeout("https://" + host + "/cdn-cgi/trace", { cache: "no-store", credentials: "omit" }, 2500);
+    if (!resp.ok) return "";
+    const m = (await resp.text()).match(/^ip=([0-9a-fA-F:.]+)$/m);
+    return m ? md5Hex(m[1]) : "";
+  } catch { return ""; }
+}
+
+/**
+ * 选优记忆是否还能直接复用：优先看网络指纹——存量记忆带指纹时同一出口即成立、
+ * 换出口立刻失效（不看年龄）；存量没有指纹（旧版本缓存）时回落到 TTL。
+ * sessionFp 为空（本会话没能测出指纹）且存量带指纹时判不新鲜，宁可重测一遍。
+ */
+export function selectionFresh(savedFp: string, savedTs: number, sessionFp: string, now: number): boolean {
+  if (savedFp) return !!sessionFp && sessionFp === savedFp;
+  return !!savedTs && now - savedTs <= AUTO_SELECT_TTL_MS;
 }

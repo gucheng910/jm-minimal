@@ -6,6 +6,7 @@
 //   · 揭示方式从「逐帧改指示器 height」（布局属性）改成「容器 translateY + 指示器绝对定位在内容上方」——只动 transform；
 //   · touchmove 不再逐个写样式，统一在 rAF 里写一次（原来每个事件都触发样式与布局回算）。
 import { useEffect, useRef, type ReactNode, type TouchEvent } from "react";
+import { animateSpring, type SpringAnimation } from "../core/spring";
 
 const MAX_PULL = 110;          // 阻力公式校正：拉到 110px 时即可达到阈值
 const REFRESH_THRESHOLD = 70;  // 阈值 70px，正常手指下滑一次即可触发
@@ -25,8 +26,15 @@ export default function PullToRefresh({ onRefresh, children }: Props) {
   const arrowRef = useRef<HTMLSpanElement | null>(null);
   const labelRef = useRef<HTMLSpanElement | null>(null);
   const rafRef = useRef(0);
+  /** 回弹弹簧（松手后从当前拉出位置弹回）：带速度连续，松手不顿挫；新触摸立刻接管 */
+  const reboundRef = useRef<SpringAnimation | null>(null);
+  /** 最近一次真正写到 DOM 的拉出量（弹簧出发点；posRef 在松手时已清零，不能拿它当出发点） */
+  const appliedPosRef = useRef(0);
 
-  useEffect(() => () => { if (rafRef.current) cancelAnimationFrame(rafRef.current); }, []);
+  useEffect(() => () => {
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    reboundRef.current?.cancel();
+  }, []);
 
   /** 动手改 DOM 前先确认节点还是它自己（防被复用） */
   function indicator(): HTMLDivElement | null {
@@ -36,6 +44,7 @@ export default function PullToRefresh({ onRefresh, children }: Props) {
 
   /** 真正写样式：只动 transform / opacity（GPU 属性） */
   function apply(pos: number) {
+    appliedPosRef.current = pos;
     const wrap = wrapRef.current;
     const ind = indicator();
     const arr = arrowRef.current;
@@ -63,18 +72,18 @@ export default function PullToRefresh({ onRefresh, children }: Props) {
     const wrap = wrapRef.current;
     const ind = indicator();
     if (!wrap || !ind) return;
-    wrap.style.transition = "transform var(--t-ui) var(--ease-out)";
-    ind.style.transition = "opacity var(--t-ui) var(--ease-out)";
-    wrap.style.transform = "";
-    ind.style.opacity = "0";
-    setTimeout(() => {
-      // 刷新已开始的话不要在这里清理（否则"正在刷新…"会在刷新途中消失）
-      if (refreshingRef.current) return;
-      // 过渡结束后清掉内联过渡（节点可能已不在：重新取一次并校验）
-      if (wrapRef.current === wrap && wrap.isConnected) wrap.style.transition = "";
-      const el = indicator();
-      if (el) el.style.transition = "";
-    }, 240);
+    // 回弹走弹簧：从当前拉出位置带速度弹回 0（apply 里的 transform/opacity 派生都随同一位置走）；
+    // 刷新中（showRefreshingUI 已接管固定位置）不弹簧——它进来取消即可。
+    reboundRef.current?.cancel();
+    reboundRef.current = null;
+    if (refreshingRef.current) return;
+    const from = appliedPosRef.current;
+    if (from <= 0.5) return;
+    reboundRef.current = animateSpring({
+      from, to: 0, stiffness: 180, damping: 23,
+      onUpdate: (x) => apply(Math.max(x, 0)),
+      onComplete: () => { reboundRef.current = null; },
+    });
   }
 
   function showRefreshingUI() {
@@ -83,6 +92,9 @@ export default function PullToRefresh({ onRefresh, children }: Props) {
     const arr = arrowRef.current;
     const lab = labelRef.current;
     if (!wrap || !ind || !arr || !lab) return;
+    reboundRef.current?.cancel();
+    reboundRef.current = null;
+    appliedPosRef.current = INDICATOR_H;
     wrap.style.transition = "none";
     ind.style.transition = "none";
     wrap.style.transform = "translateY(" + INDICATOR_H + "px)";
@@ -93,6 +105,8 @@ export default function PullToRefresh({ onRefresh, children }: Props) {
   }
 
   function handleStart(e: TouchEvent) {
+    reboundRef.current?.cancel();
+    reboundRef.current = null;
     if (window.scrollY > 0 || refreshingRef.current) return;
     startYRef.current = e.touches[0].clientY;
   }

@@ -263,7 +263,8 @@ export const THEME_BUNDLE_KEYS: ReadonlyArray<string> = [
   UI_KEYS.listLayout,
   UI_KEYS.chromeLayout,
   UI_KEYS.readerStyle,
-  UI_KEYS.themeScale
+  UI_KEYS.themeScale,
+  UI_KEYS.appearance
 ];
 
 export interface ThemeBundle {

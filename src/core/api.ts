@@ -1,8 +1,8 @@
-import { APP_VERSION, AUTO_SELECT_TTL_MS, CONTENT_SECRET, FALLBACK_SHUNT_KEYS, HEAL_COOLDOWN_MS, LINE_FAIL_STREAK, LINE_PROBE_ROUNDS, TOKEN_SECRET, UI_KEYS } from "./constants";
+import { APP_VERSION, CONTENT_SECRET, FALLBACK_SHUNT_KEYS, HEAL_COOLDOWN_MS, LINE_FAIL_STREAK, LINE_PROBE_ROUNDS, TOKEN_SECRET, UI_KEYS } from "./constants";
 import { aesEcbDecrypt, md5Hex } from "./crypto";
 import { API_PATHS } from "./endpoints";
-import { measureImages, pickFastestSource, type SpeedSample } from "./speed";
-import { chooseLine, loadHostConfig, pickLiveLine } from "./host";
+import { measureImage, measureImageByRange, measureImages, pickBestLine, pickFastestSource, type SpeedSample } from "./speed";
+import { chooseLine, fetchNetworkFingerprint, loadHostConfig, pickLiveLine, selectionFresh } from "./host";
 import { canTrust as canTrustHost, isCoolingDown as isHostCoolingDown, orderHosts, recordFailure as recordHostFailure, recordSuccess as recordHostSuccess } from "./hostHealth";
 import { getMemCache, invalidatePath, makeKey, setMemCache } from "./requestCache";
 import { bookIdOf, mergeBookMeta, rememberSeries } from "./series";
@@ -179,6 +179,10 @@ export class JMClient {
   private selecting: Promise<boolean> | null = null;
   /** 测速是否正在跑（与 selecting 不同：selecting 兑现后仍非空，用它可以区分"在跑"与"跑完过"） */
   private selectingBusy = false;
+  /** 本次会话是否由 restoreBestSelection 从新鲜记忆恢复了选优结果（后台重测节流的判据之一） */
+  private restoredBest = false;
+  /** 本次会话测出的网络出口指纹（见 core/host.fetchNetworkFingerprint）：选优记忆的复用判据 */
+  private sessionFingerprint = "";
   /** >0 表示当前处于测速/探测流程内部，期间的失败不计入线路劣化（见 noteLineFailure） */
   private probing = 0;
   /** 连续网络层失败次数（业务错误码 / 服务端已答复不计） */
@@ -266,18 +270,23 @@ export class JMClient {
     try {
       const raw = localStorage.getItem(UI_KEYS.autoSelectCache);
       if (!raw) return false;
-      const saved = JSON.parse(raw) as { host?: string; shunt?: string; imgHost?: string; ts?: number };
-      if (!saved.host || !saved.shunt || !saved.ts) return false;
-      if (Date.now() - saved.ts > AUTO_SELECT_TTL_MS) return false;
+      const saved = JSON.parse(raw) as { host?: string; shunt?: string; imgHost?: string; ts?: number; fp?: string };
+      if (!saved.host || !saved.shunt) return false;
       // 记忆里的图床可能已经失效（官方换源 / 代理挂掉）：先验一张图，坏了就走完整测速。
       // 不验的话恢复出来的正是"线路能通、封面全白"那种状态（老设备冷启动白封面十几秒的根因）
       if (saved.imgHost && !(await imageHostOk(saved.imgHost, 4000))) return false;
       // express(0) 不再作为自动选优结果（正文图被 CDN 重置，见 runAutoSelect 注释）：
       // 旧缓存里还是 0 就判无效，重新测速挑一个官方源，避免"封面能出、正文全黑"。
       if (String(saved.shunt) === "0") return false;
+      // 网络指纹判据（借鉴 Hentai-Park）：带指纹的记忆只在同一出口 IP 复用，换网立刻作废；
+      // 旧记忆没有指纹时回落 TTL。指纹测不出且存量带指纹 → 判不可信，走完整测速。
+      const fp = await fetchNetworkFingerprint(saved.host);
+      this.sessionFingerprint = fp;
+      if (!selectionFresh(saved.fp || "", saved.ts || 0, fp, Date.now())) return false;
       this.selectLine(saved.host);
       this.setImageShunt(saved.shunt);
       await this.getSetting();
+      this.restoredBest = true;
       return true;
     } catch {
       return false;
@@ -290,13 +299,29 @@ export class JMClient {
         host: this.apiBase.replace(/^https?:\/\//, "").replace(/\/$/, ""),
         shunt: this.imageShunt,
         imgHost: String(this.setting?.img_host || ""),
-        ts: Date.now()
+        ts: Date.now(),
+        fp: this.sessionFingerprint
       }));
     } catch { /* ignore */ }
   }
 
-  /** 启动自动选优：并发测速官方线路 + 各图源图床，应用最快线路与图源（每次会话只执行一次）。返回是否有可用线路/图源 */
-  autoSelectBest(): Promise<boolean> {
+  /** 上次自动选优的记忆是否仍可直接复用：指纹优先（同出口即新鲜）、旧缓存回落 TTL（见 host.selectionFresh），与 restoreBestSelection 同一把尺 */
+  private bestCacheFresh(): boolean {
+    try {
+      const raw = localStorage.getItem(UI_KEYS.autoSelectCache);
+      if (!raw) return false;
+      const saved = JSON.parse(raw) as { ts?: number; fp?: string };
+      return selectionFresh(saved.fp || "", saved.ts || 0, this.sessionFingerprint, Date.now());
+    } catch { return false; }
+  }
+
+  /** 启动自动选优：并发测速官方线路 + 各图源图床，应用最快线路与图源（每次会话只执行一次）。
+   *  force=true 绕过新鲜记忆节流（手动测速、线路劣化自愈用）；默认（冷启动后台纠偏）时，
+   *  记忆新鲜且本次会话正按它恢复运行就直接复用，不再重复跑整套探测——那套探测要跑十几次
+   *  业务请求，且测速落定会触发 jm:setting 让封面整屏重刷（每次冷启动都闪一下）。
+   *  线路真的变坏时由劣化自愈强制重测兜底（noteLineFailure 传 force），不依赖这次后台探测。 */
+  autoSelectBest(force = false): Promise<boolean> {
+    if (!force && this.restoredBest && this.bestCacheFresh()) return Promise.resolve(true);
     if (!this.selecting) {
       this.selecting = this.runAutoSelect()
         .catch(() => false)
@@ -330,8 +355,8 @@ export class JMClient {
     if (!this.setting) { try { await this.getSetting(); } catch { /* 尽力而为 */ } }
     // 1) 线路测速：真实业务接口 /setting + 每线多轮取中位数（见 measureLines 的实测依据）
     const lineSamples = await this.measureLines(servers.map(([host]) => host));
-    // 线路没有 express 概念（tag 就是主机名，不会是 "0"），这里等价于"最快的可用线路"
-    const bestLine = pickFastestSource(lineSamples);
+    // 线路没有 express 概念（tag 就是主机名，不会是 "0"）：官方 cn 声明线路优先，其次最快（见 pickBestLine）
+    const bestLine = pickBestLine(lineSamples);
     let anyOk = false;
     if (bestLine) {
       this.selectLine(String(bestLine.tag || ""));
@@ -384,7 +409,11 @@ export class JMClient {
     }
     // 只有真正选到可用线路/图源才写缓存：否则会把"全失败时的默认值"当成最优存下来，
     // 之后 restoreBestSelection 会把死图源直接恢复回来（2026-09-11 老设备封面全白的另一半原因）
-    if (anyOk) this.saveBestSelection();
+    if (anyOk) {
+      // 记住本次的网络出口指纹：下次同网络直接复用这套选优结果，换网再重测（见 fetchNetworkFingerprint）
+      this.sessionFingerprint = (await fetchNetworkFingerprint(this.apiBase)) || this.sessionFingerprint;
+      this.saveBestSelection();
+    }
     return anyOk;
   }
 
@@ -400,13 +429,15 @@ export class JMClient {
    */
   private async measureLines(hosts: string[]): Promise<SpeedSample[]> {
     const times = new Map<string, number[]>();
+    const cnHosts = new Set<string>();
     for (let round = 0; round < LINE_PROBE_ROUNDS; round++) {
       // 同一轮内所有线路并发（串行会把"并发"的差别算进单线耗时）
-      const one = await Promise.all(hosts.map(async (host) => ({ host, ms: await this.probeLineOnce(host) })));
-      for (const r of one) {
-        if (r.ms === null) continue;
-        const arr = times.get(r.host);
-        if (arr) arr.push(r.ms); else times.set(r.host, [r.ms]);
+      const one = await Promise.all(hosts.map(async (host) => ({ host, r: await this.probeLineOnce(host) })));
+      for (const { host, r } of one) {
+        if (!r) continue;
+        if (r.cn) cnHosts.add(host);
+        const arr = times.get(host);
+        if (arr) arr.push(r.ms); else times.set(host, [r.ms]);
       }
     }
     const out: SpeedSample[] = hosts.map((host) => {
@@ -418,26 +449,29 @@ export class JMClient {
         tag: host,
         url: "https://" + host + "/" + API_PATHS.setting,
         ms: ok ? arr[Math.floor(arr.length / 2)] : 0,
-        ok
+        ok,
+        cn: cnHosts.has(host)
       };
     });
     return out.sort((a, b) => (a.ok === b.ok ? a.ms - b.ms : a.ok ? -1 : 1));
   }
 
-  /** 单次线路探测：强制指定线路打业务接口，失败返回 null（不重试、不缓存） */
-  private async probeLineOnce(host: string): Promise<number | null> {
+  /** 单次线路探测：强制指定线路打业务接口，失败返回 null（不重试、不缓存）。
+   *  cn = 该线路是否为官方声明的大陆专属线路（is_cn=1 且 cn_base_url 恰好指向它），供选线优先（见 speed.pickBestLine） */
+  private async probeLineOnce(host: string): Promise<{ ms: number; cn: boolean } | null> {
     const t0 = nowMs();
     try {
-      await this.request<SettingConfig>(
+      const cfg = await this.request<SettingConfig>(
         API_PATHS.setting,
         { app_img_shunt: this.imageShunt, t: Math.floor(Date.now() / 1000) },
         // host 指定线路 → request() 的"解密失败换线"兜底不会介入，测到的就是这条线的时间
         { host, retries: 1, timeoutMs: 8000, cacheTtlMs: 0 }
       );
+      const cnBase = String(cfg?.cn_base_url || "").replace(/^https?:\/\//, "").replace(/\/+$/, "");
+      return { ms: Math.round(nowMs() - t0), cn: cfg?.is_cn === 1 && cnBase === host };
     } catch {
       return null;
     }
-    return Math.round(nowMs() - t0);
   }
 
   /**
@@ -449,10 +483,12 @@ export class JMClient {
     const usable = hostByKey.filter((p) => p.host);
     if (usable.length === 0) return [];
     const stamp = String(Date.now());
-    const probe = (path: string) => measureImages(
-      usable.map((p) => ({ label: p.key, url: "https://" + p.host + path + "?t=" + stamp, tag: p.key })),
-      6000
-    );
+    const probe = async (path: string) => Promise.all(usable.map(async (p) => {
+      const url = "https://" + p.host + path + "?t=" + stamp;
+      // 先 Range 探针（只拉一小段验真图，不必整图下回来）；判断不了（无 CORS 头）才回落 <img> 全量测
+      const ranged = await measureImageByRange(p.key, url, 6000, p.key);
+      return ranged ?? measureImage(p.key, url, 6000, p.key);
+    })).then((list) => list.sort((a, b) => (a.ok === b.ok ? a.ms - b.ms : a.ok ? -1 : 1)));
     for (const path of PROBE_PHOTO_PATHS) {
       const samples = await probe(path);
       if (samples.some((s) => s.ok)) return samples;
@@ -474,7 +510,7 @@ export class JMClient {
     this.lastHealAt = now;
     // 正常路径下 autoSelectBest 每次会话只跑一次（selecting 兑现后仍非空），自愈必须显式放行它
     this.selecting = null;
-    void this.autoSelectBest().catch(() => false);
+    void this.autoSelectBest(true).catch(() => false); // 自愈：记忆再新鲜也不能挡住对已劣化线路的处置
   }
 
   /** 探测指定图源 key 的图床地址（只读，不改变当前图源） */

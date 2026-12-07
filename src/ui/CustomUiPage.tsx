@@ -41,6 +41,7 @@ import { resetListLayout, saveListLayout } from "../core/listLayout";
 import { loadChromeLayout, resetChromeLayout, saveChromeLayout } from "../core/chromeLayout";
 import type { ChromeLayoutConfig, ChromeSection } from "../core/chromeLayout";
 import { loadReaderStyle, resetReaderStyle, saveReaderStyle } from "../core/readerStyle";
+import { pushUndoSnapshot, undoLast } from "../core/undo";
 import type { ReaderStyleConfig } from "../core/readerStyle";
 
 /**
@@ -389,8 +390,13 @@ export default function CustomUiPage({ open, onClose, entering, closing, initial
     }
   }
 
+  /** 撤销快照：离散落盘前统一入栈（resetAll 期间只入一次，见下方 suppress） */
+  const undoSuppressRef = useRef(false);
+  function pushUndoOnce() { if (!undoSuppressRef.current) pushUndoSnapshot(); }
+
   function applyLayout(next: DetailLayoutConfig) {
     if (next === layoutRef.current) return;
+    pushUndoOnce();
     snapshotBlocks(); // FLIP 的 F
     layoutRef.current = next;
     setLayout(next);
@@ -417,6 +423,7 @@ export default function CustomUiPage({ open, onClose, entering, closing, initial
   function commitLayout() {
     if (!dragDirtyRef.current) return;
     dragDirtyRef.current = false;
+    pushUndoOnce();
     saveDetailLayout(layoutRef.current);
     emitSelf(selfEmitRef, "jm:detailLayout");
   }
@@ -429,6 +436,7 @@ export default function CustomUiPage({ open, onClose, entering, closing, initial
     if (styleTimerRef.current != null) { clearTimeout(styleTimerRef.current); styleTimerRef.current = null; }
     if (!styleDirtyRef.current) return;
     styleDirtyRef.current = false;
+    pushUndoOnce();
     saveDetailStyle(styleRef.current);
     emitSelf(selfStyleEmitRef, "jm:detailStyle");
   }
@@ -454,6 +462,7 @@ export default function CustomUiPage({ open, onClose, entering, closing, initial
    */
   function applyStyle(next: DetailStyleConfig) {
     if (next === styleRef.current) return;
+    pushUndoOnce();
     if (styleTimerRef.current != null) { clearTimeout(styleTimerRef.current); styleTimerRef.current = null; }
     styleDirtyRef.current = false;
     styleRef.current = next;
@@ -470,18 +479,22 @@ export default function CustomUiPage({ open, onClose, entering, closing, initial
    */
   function applyChrome(next: ChromeLayoutConfig) {
     if (next === chrome) return;
+    pushUndoOnce();
     setChrome(next);
     saveChromeLayout(next);
     emitSelf(selfChromeEmitRef, "jm:chromeLayout");
   }
   function applyRdStyle(next: ReaderStyleConfig) {
     if (next === rdStyle) return;
+    pushUndoOnce();
     setRdStyle(next);
     saveReaderStyle(next);
     emitSelf(selfRdStyleEmitRef, "jm:readerStyle");
   }
   /** 恢复默认：结构与观感一起（调研：HA 的 revert 就是**一个**按钮） */
   function resetAll() {
+    pushUndoSnapshot(); // 整页复位只记一步（里面的 apply* 靠 suppress 不再重复入栈）
+    undoSuppressRef.current = true;
     applyLayout(resetDetailLayout());
     applyStyle(resetDetailStyle());
     // v3.3：「排布总表」删除后，列表页的配置（列数 / 副标题字段）也归到这一个入口 ——
@@ -491,6 +504,7 @@ export default function CustomUiPage({ open, onClose, entering, closing, initial
     // v3.13：两页新增的配置同样必须归口到这里 —— 四页各留一个"恢复默认"才是真的乱。
     applyChrome(resetChromeLayout());
     applyRdStyle(resetReaderStyle());
+    undoSuppressRef.current = false;
   }
 
   /**
@@ -596,6 +610,13 @@ export default function CustomUiPage({ open, onClose, entering, closing, initial
       <h2>{screen === "editor" ? pageLabel : "自定义 UI"}</h2>
       {screen === "editor" && (
         <>
+          <button
+            type="button"
+            className="ed-back"
+            aria-label="撤销上一步外观修改"
+            title="撤销上一步外观修改（界面将刷新）"
+            onClick={() => { if (undoLast()) window.location.reload(); }}
+          >↩</button>
           <div className="seg-choice ed-modeswitch" role="group" aria-label="编辑模式">
             {(["edit", "preview"] as Mode[]).map((m) => (
               <button

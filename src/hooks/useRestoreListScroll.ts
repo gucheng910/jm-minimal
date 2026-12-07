@@ -32,9 +32,13 @@ function maxScrollY(): number {
  *
  * @param active 列表此刻是否真的在屏上（mode === "home"）
  * @param key    列表身份（首页 / 分类 / 搜索各一份）
+ * @param opts.onNeedMore 高度不够时回调列表补一页（深位置恢复：先补载到原页数高度才滚得准）
  */
-export function useRestoreListScroll(active: boolean, key: string): void {
+export function useRestoreListScroll(active: boolean, key: string, opts?: { onNeedMore?: () => boolean }): void {
   const timerRef = useRef(0);
+  // 回调经 ref 转发：effect 只依赖 [active, key]，调用方闭包换新（feed 状态变化）不重启守候
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
 
   useEffect(() => {
     if (timerRef.current) { window.clearTimeout(timerRef.current); timerRef.current = 0; }
@@ -69,7 +73,12 @@ export function useRestoreListScroll(active: boolean, key: string): void {
       if (cancelled) return;
       if (Math.abs(window.scrollY - y) <= TOL) { cleanup(); return; }
       // 高度够得着才滚：否则"一次滚到顶、随后涨高再滚"会让画面来回跳
-      if (maxScrollY() >= y - TOL) window.scrollTo(0, y);
+      if (maxScrollY() >= y - TOL) {
+        window.scrollTo(0, y);
+      } else {
+        // 高度不够多半是页数没补齐（切 tab 重挂载只回第一页）：请列表先补一页，下一拍再看高度
+        try { optsRef.current?.onNeedMore?.(); } catch { /* ignore */ }
+      }
       if (Date.now() - startedAt > MAX_WAIT_MS) { cleanup(); return; }
       timerRef.current = window.setTimeout(tick, TICK_MS);
     };

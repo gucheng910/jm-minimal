@@ -45,6 +45,20 @@ export const HOST_URLS: string[] = [
   "https://rup4a04-c03.tos-cn-beijing.bytepluses.com.cn/newsvr-2025.txt"
 ];
 
+/**
+ * 内置兜底线路表快照（2026-12-12 解密官方 newsvr-2025.txt 的 jm3_Server 原样抄录）。
+ * 用途：全新安装且三个线路表镜像全部够不到、本地又无缓存时兜底启动
+ *（竞品 Hentai-Park 同样内置兜底域名列表）。域名会轮换，所以这份只是最后防线：
+ * 只要在线线路表能拉到，就以实时表为准并覆盖本地缓存。
+ */
+export const FALLBACK_JM3_SERVER: Array<[string, string]> = [
+  ["www.cdnutc.club", "線路1"],
+  ["www.cdnutc.cc", "線路2"],
+  ["www.cdngwc.net", "線路3"],
+  ["www.cdngwc.club", "線路4"],
+  ["www.cdnutc.me", "線路5"]
+];
+
 export const STORAGE_KEYS = {
   apiUrl: "apiUrl",
   hostServer: "hostServer",
@@ -99,7 +113,15 @@ export const UI_KEYS = {
   /** 「不再提醒」跳过的**那一个**版本号；见 core/appVersion.ts */
   updateSkip: "jmclient.update.skip",
   /** 上次静默检查更新的时刻（节流用）；见 core/appVersion.ts */
-  updateCheckedAt: "jmclient.update.checkedAt"
+  updateCheckedAt: "jmclient.update.checkedAt",
+  /** 上次成功下完更新包的通道（直连/镜像名）；见 core/updateAndroid.ts */
+  updateChannel: "jmclient.update.channel.v1",
+  /** 全局外观（配色预设/自定义三色/字体栈/背景）；见 core/appearance.ts */
+  appearance: "jmclient.appearance.v1",
+  /** 配置档案库（命名档案集合）；见 core/profiles.ts */
+  profiles: "jmclient.profiles.v1",
+  /** 外观修改撤销栈（整栈快照环形存储）；见 core/undo.ts */
+  undo: "jmclient.undo.v1"
 } as const;
 
 /**

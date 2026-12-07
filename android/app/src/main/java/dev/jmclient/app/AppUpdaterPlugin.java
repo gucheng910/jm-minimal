@@ -43,6 +43,8 @@ public class AppUpdaterPlugin extends Plugin {
       File f = targetFile();
       if (f.exists()) f.delete();
       DownloadManager dm = (DownloadManager) getContext().getSystemService(Context.DOWNLOAD_SERVICE);
+      // 切通道前先取消上一个任务：不然它还在往同一个文件里写，两个任务抢一个目标文件必坏
+      if (taskId >= 0) { try { dm.remove(taskId); } catch (Exception ignored) { } taskId = -1; }
       DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
       req.setDestinationInExternalFilesDir(getContext(), Environment.DIRECTORY_DOWNLOADS, f.getName());
       req.setMimeType("application/vnd.android.package-archive");
@@ -71,6 +73,10 @@ public class AppUpdaterPlugin extends Plugin {
         try (Cursor c = dm.query(q)) {
           if (c != null && c.moveToFirst()) {
             int status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+            int downloadedIdx = c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR);
+            if (downloadedIdx >= 0) r.put("bytesDownloaded", c.getLong(downloadedIdx));
+            int totalIdx = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES);
+            if (totalIdx >= 0) r.put("totalBytes", c.getLong(totalIdx));
             if (status == DownloadManager.STATUS_SUCCESSFUL) {
               r.put("done", true);
             } else if (status == DownloadManager.STATUS_FAILED) {

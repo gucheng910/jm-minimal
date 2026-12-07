@@ -17,8 +17,10 @@ export function FeedError({ error, children }: {
 }) {
   if (!error) return null;
   return (
-    <div className="card err">
-      {error}
+    <div className="card err state-box">
+      <div className="state-ico" aria-hidden="true">!</div>
+      <p className="state-title">加载失败</p>
+      <p className="state-desc">{error}</p>
       {children}
     </div>
   );

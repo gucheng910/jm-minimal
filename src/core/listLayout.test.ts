@@ -35,6 +35,27 @@ import type { AlbumSummary } from "./types";
 
 beforeEach(() => localStorage.clear());
 
+describe("卡片形态扩档（large/text）与封面处理档位", () => {
+  it("large/text 是合法形态且有网格类名；非法值回 poster", () => {
+    expect(normalizeListLayout({ form: "large" }).form).toBe("large");
+    expect(normalizeListLayout({ form: "text" }).form).toBe("text");
+    expect(normalizeListLayout({ form: "hologram" }).form).toBe("poster");
+    expect(listFormClass(normalizeListLayout({ form: "large" }))).toBe("form-large");
+    expect(listFormClass(normalizeListLayout({ form: "text" }))).toBe("form-text");
+    expect(formUsesColumns(normalizeListLayout({ form: "large" }))).toBe(true);
+    expect(formUsesColumns(normalizeListLayout({ form: "text" }))).toBe(true);
+    expect(formUsesColumns(normalizeListLayout({ form: "row" }))).toBe(false);
+  });
+
+  it("coverTreatment 默认 off、只认 blur/gray", () => {
+    expect(normalizeListLayout({}).coverTreatment).toBe("off");
+    expect(normalizeListLayout({ coverTreatment: "blur" }).coverTreatment).toBe("blur");
+    expect(normalizeListLayout({ coverTreatment: "gray" }).coverTreatment).toBe("gray");
+    expect(normalizeListLayout({ coverTreatment: "pixelate" }).coverTreatment).toBe("off");
+    expect(DEFAULT_LIST_LAYOUT.coverTreatment).toBe("off");
+  });
+});
+
 /** 改造前源码里那一句，逐字照抄 —— 作为"默认不许变"的基准 */
 const oldSubtitle = (a: AlbumSummary) =>
   [a.author, a.category?.title, a.sub].filter(Boolean).join(" · ");
@@ -290,7 +311,7 @@ describe("v3.14 形态 / 标题行数", () => {
   });
 
   it("选项表与类型同源（面板直接迭代它，别处不重写一份）", () => {
-    expect(LIST_FORM_OPTIONS.map((o) => o.value)).toEqual(["poster", "overlay", "row"]);
+    expect(LIST_FORM_OPTIONS.map((o) => o.value)).toEqual(["poster", "overlay", "row", "large", "text"]);
     expect(LIST_TITLE_OPTIONS.map((o) => o.value)).toEqual([2, 1]);
     expect(LIST_COLUMN_OPTIONS.map((o) => o.value)).toEqual(["auto", 3, 2]);
   });

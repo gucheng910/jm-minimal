@@ -5,6 +5,8 @@ export interface SpeedSample {
   url: string;
   ms: number;
   ok: boolean;
+  /** 线路样本专用：该线路即官方 /setting 声明的大陆专属线路（is_cn=1 且 cn_base_url 指向它） */
+  cn?: boolean;
   /** 调用方自定义标记（图源测速里放源 key），用于把样本精确映射回业务对象 */
   tag?: string;
 }
@@ -90,4 +92,78 @@ export function pickFastestSource(samples: SpeedSample[], expressTag = "0"): Spe
   const official = ok.filter((s) => String(s.tag ?? "") !== String(expressTag));
   const pool = official.length > 0 ? official : ok;
   return pool.reduce((best, s) => (s.ms < best.ms ? s : best), pool[0]);
+}
+
+/**
+ * 挑线路（与挑图源的 pickFastestSource 分开）：官方 /setting 会声明大陆专属线路
+ *（is_cn=1 时 cn_base_url 指向的那条；借鉴 Hentai-Park 选路排序里的大陆优先）。
+ * 大陆网络下被官方点名的线路通常有专门回源，比探针快几十毫秒的海外线路在真实
+ * 流量下更稳，所以 cn 池非空就优先于纯延迟；池为空时按延迟选（非大陆网络
+ * is_cn 不是 1、样本 cn 全空，自然退化为纯延迟选，无副作用）。
+ */
+export function pickBestLine(samples: SpeedSample[]): SpeedSample | null {
+  const ok = samples.filter((s) => s.ok);
+  if (ok.length === 0) return null;
+  const cn = ok.filter((s) => s.cn);
+  const pool = cn.length > 0 ? cn : ok;
+  return pool.reduce((best, s) => (s.ms < best.ms ? s : best), pool[0]);
+}
+
+/** 响应首字节是否像图片（JPEG/PNG/GIF/WEBP 魔数），Range 探针据此判定真能出图 */
+function looksLikeImage(b: Uint8Array): boolean {
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return true;
+  if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return true;
+  if (b.length >= 4 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return true;
+  if (b.length >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return true;
+  return false;
+}
+
+/**
+ * Range 探针：只拉一小段字节判定「图床真能出图 + 速度」，代替整图 <img> 解码测速。
+ *（借鉴 Hentai-Park：对每个图源发 Range: bytes=0-1023 验真图，几百字节成结论，
+ * 不必为测速把整张正文图下回来。）判定：状态 2xx 且首字节像图片；HTTP 错误状态
+ *（403/404）是「判过了出不了图」返回 ok:false，不回落。
+ * 返回 null = 判断不了（fetch 类型错误，多半图床不给 CORS 头，拿不到状态/字节）——
+ * 调用方对 null 回落到 <img> 全量加载测速（measureImage），与改造前行为一致。
+ * ms 是到首字节的耗时（TTFB），与全量下载耗时不是同一口径，所以同一批样本内
+ * 只能互相比较（measureShuntHosts 整批都走这一路时才成立，混入回落样本时排序
+ * 会把回落样本的整图耗时当成劣势——能接受：它本来就是被迫的备选）。
+ */
+export async function measureImageByRange(label: string, url: string, timeoutMs = 6000, tag?: string): Promise<SpeedSample | null> {
+  const start = performance.now();
+  const elapsed = () => Math.round(performance.now() - start);
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (ctrl) timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const fetching = fetch(url, {
+      cache: "no-store", credentials: "omit", mode: "cors",
+      headers: { Range: "bytes=0-2047" },
+      ...(ctrl ? { signal: ctrl.signal } : {}),
+    });
+    const resp = ctrl
+      ? await fetching
+      : await Promise.race([
+          fetching,
+          new Promise<Response>((_, reject) => { timer = setTimeout(() => reject(new Error("range-probe timeout")), timeoutMs); }),
+        ]);
+    if (!resp.ok) return { label, url, ms: elapsed(), ok: false, tag };
+    let first: Uint8Array;
+    const reader = resp.body && typeof resp.body.getReader === "function" ? resp.body.getReader() : null;
+    if (reader) {
+      const { value, done } = await reader.read();
+      try { void reader.cancel(); } catch { /* 忽略取消失败 */ }
+      if (done || !value) return { label, url, ms: elapsed(), ok: false, tag };
+      first = value;
+    } else {
+      first = new Uint8Array(await resp.arrayBuffer()).slice(0, 2048);
+    }
+    return { label, url, ms: elapsed(), ok: looksLikeImage(first), tag };
+  } catch (e) {
+    // CORS/类型错误拿不到任何判定依据 → 交回调用方走 <img>；超时/中止是判过的失败
+    if (e instanceof TypeError) return null;
+    return { label, url, ms: elapsed(), ok: false, tag };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }

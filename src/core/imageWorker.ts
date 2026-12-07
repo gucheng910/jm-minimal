@@ -61,11 +61,26 @@ function targetWidth(w: number): number {
   return Math.max(1, Math.min(MAX_SIDE, Math.round(w || 1)));
 }
 
+/** 单张封面取字节的超时：主线程侧 6s 放弃后这里还在跑的任务靠它收尾，不让它无限占着在途名额 */
+const FETCH_TIMEOUT_MS = 20000;
+
+/** 跨域取字节（带超时中止）：裸 fetch 挂死时整个 Worker 消息处理都不会给主线程回音 */
+async function fetchBytes(url: string): Promise<Response> {
+  if (typeof AbortController === "undefined") return fetch(url, { credentials: "omit", mode: "cors" });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    return await fetch(url, { credentials: "omit", mode: "cors", signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** 取字节：先本地缓存，miss 再网络（网络命中后落盘） */
 async function bytesOf(url: string): Promise<{ blob: Blob; cached: boolean }> {
   const hit = await coverGet(url);
   if (hit && hit.size > 0) return { blob: hit, cached: true };
-  const res = await fetch(url, { credentials: "omit", mode: "cors" });
+  const res = await fetchBytes(url);
   if (!res.ok) throw new Error("HTTP " + res.status);
   const blob = await res.blob();
   // 只缓存 http(s)：blob:/data: 的键（URL）在下次启动就失效了，存进去只是垃圾

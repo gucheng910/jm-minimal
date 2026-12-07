@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { pickLiveLine } from "./host";
+import { fetchNetworkFingerprint, loadHostConfig, pickLiveLine, selectionFresh } from "./host";
+import { FALLBACK_JM3_SERVER, HOST_KEY_SECRET, HOST_URLS, UI_KEYS } from "./constants";
+import { md5Hex } from "./crypto";
+import AES from "crypto-js/aes";
+import ECB from "crypto-js/mode-ecb";
+import Pkcs7 from "crypto-js/pad-pkcs7";
+import Utf8 from "crypto-js/enc-utf8";
 
 /**
  * 探活选线路（`pickLiveLine`）—— 修的是"约 1/4 冷启动挑到死线路，登录永远网络连接失败"。
@@ -20,6 +26,73 @@ const resp = (status: number) => new Response("x", { status });
 
 beforeEach(() => { vi.unstubAllGlobals(); });
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+/** 用与 parseHostText 相反的加密造一份真实线路表密文，测竞速不必假设解密细节 */
+function hostCipherText(cfg: unknown): string {
+  const key = Utf8.parse(md5Hex(HOST_KEY_SECRET));
+  return AES.encrypt(JSON.stringify(cfg), key, { mode: ECB, padding: Pkcs7 }).toString();
+}
+const HOST_CFG = { jm3_Server: [["line1.test", "線路1"]] };
+
+describe("loadHostConfig：三条镜像并行竞速（原来串行，最坏等 18s）", () => {
+  beforeEach(() => { localStorage.clear(); });
+
+  it("第一条慢（1.2s 后失败）、第二条快成功：不等第一条就返回线路表", async () => {
+    stubFetch((u) => {
+      if (u === HOST_URLS[0]) return new Promise<Response>((_, rej) => setTimeout(() => rej(new Error("timeout")), 1200));
+      if (u === HOST_URLS[1]) return Promise.resolve(new Response(hostCipherText(HOST_CFG)));
+      return Promise.reject(new Error("unexpected url: " + u));
+    });
+    const t0 = Date.now();
+    const cfg = await loadHostConfig();
+    expect(cfg.jm3_Server).toEqual(HOST_CFG.jm3_Server);
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
+  it("全部失败且无缓存：回落到内置线路表快照（全新安装死在门口的防线）", async () => {
+    stubFetch(() => Promise.reject(new TypeError("[network] failed")));
+    await expect(loadHostConfig()).resolves.toEqual({ Setting: [], Server: [], jm3_Server: FALLBACK_JM3_SERVER });
+  });
+
+  it("全部失败时回退到已过期的本地缓存（有总比没有强）", async () => {
+    localStorage.setItem(UI_KEYS.hostConfigCache, JSON.stringify({ ts: Date.now() - 13 * 3600 * 1000, cfg: HOST_CFG }));
+    stubFetch(() => Promise.reject(new TypeError("[network] failed")));
+    await expect(loadHostConfig()).resolves.toEqual(HOST_CFG);
+  });
+});
+
+describe("网络指纹与选优记忆判据（借鉴 Hentai-Park）", () => {
+    it("带指纹的记忆：同出口不过期也新鲜，换出口立刻失效", () => {
+      const now = Date.now();
+      expect(selectionFresh("fpA", now - 30 * 24 * 3600 * 1000, "fpA", now)).toBe(true);
+      expect(selectionFresh("fpA", now, "fpB", now)).toBe(false);
+      expect(selectionFresh("fpA", now, "", now)).toBe(false);
+    });
+
+    it("旧记忆没有指纹时回落 TTL", () => {
+      const now = Date.now();
+      expect(selectionFresh("", now - 1000, "fpX", now)).toBe(true);
+      expect(selectionFresh("", now - 46 * 60 * 1000, "fpX", now)).toBe(false);
+      expect(selectionFresh("", 0, "fpX", now)).toBe(false);
+    });
+
+    it("fetchNetworkFingerprint：同 IP 同指纹、异 IP 异指纹、非 200 空串", async () => {
+      stubFetch(async (u) => {
+        if (u.includes("a.test")) return new Response("fl=1\nip=203.0.113.7\nloc=CN", { status: 200 });
+        if (u.includes("b.test")) return new Response("ip=198.51.100.9", { status: 200 });
+        return new Response("nope", { status: 403 });
+      });
+      const fa = await fetchNetworkFingerprint("a.test");
+      const fb = await fetchNetworkFingerprint("b.test");
+      const fc = await fetchNetworkFingerprint("c.test");
+      expect(fa).toBeTruthy();
+      expect(fa).toBe(await fetchNetworkFingerprint("https://a.test/path"));
+      expect(fb).toBeTruthy();
+      expect(fa).not.toBe(fb);
+      expect(fc).toBe("");
+    });
+  });
+
 
 describe("pickLiveLine：并行探活挑线路", () => {
   it("返回应答的那条线路；403 也算活（不能看 resp.ok）", async () => {

@@ -165,12 +165,13 @@ export const STYLE_RANGE: Record<NumericStyleKey, { min: number; max: number; st
 
 export const DEFAULT_DETAIL_STYLE: DetailStyleConfig = {
   version: 3,
-  /* v3.18：104 → 120。封面从 104×139 加到 120×160 是改版规范 §2.2 的要求，
+  /* v3.19（美术轮）：120 → 144、标题 16 → 20。封面在详情首屏的主角地位与标题层级一起抬（CSS 同步改，见 index.css \.d-cover-box / --fs-title）。
+   * v3.18：104 → 120。封面从 104×139 加到 120×160 是改版规范 §2.2 的要求，
      而"默认值必须等于 CSS 里的实际值"是这一层的红线 —— CSS 改成 120 而这里留 104，
      就会出现"配置说 104、页面画 120"（滑块与渲染不一致）。
      ⚠️ 改这里要同步改 detailStyle.test.ts 里钉住 104 的断言。 */
-  cover: 120,
-  title: 16,
+  cover: 144,
+  title: 20,
   desc: 2,
   descAll: false,
   density: "normal",

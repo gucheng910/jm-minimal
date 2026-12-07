@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { clearListScrollMemory, forgetListY, recallListY, rememberListY } from "./listScroll";
+import { clearListScrollMemory, forgetListY, recallListPage, recallListY, rememberListPage, rememberListY } from "./listScroll";
 
 describe("列表滚动位置的短期记忆", () => {
   beforeEach(() => clearListScrollMemory());
@@ -42,5 +42,36 @@ describe("列表滚动位置的短期记忆", () => {
     rememberListY("home", 900);
     forgetListY("home");
     expect(recallListY("home")).toBe(0);
+  });
+});
+
+describe("列表页数记忆（深位置恢复的补载依据）", () => {
+  beforeEach(() => clearListScrollMemory());
+
+  it("没记过 = 1；按 key 各记各的", () => {
+    expect(recallListPage("home")).toBe(1);
+    expect(recallListPage("")).toBe(1);
+    rememberListPage("home", 7);
+    rememberListPage("categories", 3);
+    expect(recallListPage("home")).toBe(7);
+    expect(recallListPage("categories")).toBe(3);
+    expect(recallListPage("search")).toBe(1);
+  });
+
+  it("取整夹正；非法值不写（0/负/NaN 保留旧值）", () => {
+    rememberListPage("home", 4.9);
+    expect(recallListPage("home")).toBe(4);
+    rememberListPage("home", 0);
+    rememberListPage("home", -2);
+    rememberListPage("home", Number.NaN);
+    expect(recallListPage("home")).toBe(4);
+  });
+
+  it("forget 同时清掉页数（内容整体替换后不能按旧页数补载）", () => {
+    rememberListY("home", 9000);
+    rememberListPage("home", 9);
+    forgetListY("home");
+    expect(recallListY("home")).toBe(0);
+    expect(recallListPage("home")).toBe(1);
   });
 });

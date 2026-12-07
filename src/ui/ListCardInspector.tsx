@@ -1,4 +1,5 @@
 import {
+  COVER_TREATMENT_OPTIONS,
   LIST_COLUMN_OPTIONS,
   LIST_FIELD_META,
   LIST_FORM_OPTIONS,
@@ -7,6 +8,7 @@ import {
   isListFieldHidden,
   moveListField,
   saveListLayout,
+  setCoverTreatment,
   setListColumns,
   setListFieldHidden,
   setListForm,
@@ -83,6 +85,26 @@ export default function ListCardInspector({ onClose }: Props) {
               aria-label={"卡片形态 " + o.label}
               title={o.hint}
               onClick={() => apply(setListForm(cfg, o.value))}
+            >{o.label}</button>
+          ))}
+        </div>
+      </div>
+
+      <div className="dl-style ed-width" data-width-key="list-cover-treatment">
+        <p className="grpname">
+          敏感封面处理
+          <em className="dl-from">命中标签屏蔽词的专辑封面自动模糊/灰度，长按看清</em>
+        </p>
+        <div className="seg-choice ed-span" aria-label="敏感封面处理">
+          {COVER_TREATMENT_OPTIONS.map((o) => (
+            <button
+              key={o.value}
+              type="button"
+              className={cfg.coverTreatment === o.value ? "on" : ""}
+              aria-pressed={cfg.coverTreatment === o.value}
+              aria-label={"敏感封面处理 " + o.label}
+              title={o.hint}
+              onClick={() => apply(setCoverTreatment(cfg, o.value))}
             >{o.label}</button>
           ))}
         </div>

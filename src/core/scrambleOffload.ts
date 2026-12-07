@@ -222,4 +222,130 @@ export function shutdownScrambleWorker(): void {
     if (lane.worker) disposeLane(lane, "主动关闭");
     lane.worker = undefined;
   }
+  if (fusedWorker) disposeFusedWorker("主动关闭");
+  fusedWorker = undefined; // 下次进阅读器会按需重建；拉黑名单保留（同一会话内仍然有效）
+}
+
+// —— 融合任务（正文图直取重组）：独立 Worker 线程 + 并发池，主线程不再先解码乱码图 ——
+export interface FusedResult {
+  bitmap: ImageBitmap;
+  /** 实际保留的修复遍数（repair 时才有） */
+  fixed: number;
+  bands: SeamFixInfo[];
+}
+
+const FUSED_MAX_CONCURRENT = 3;
+const FUSED_TIMEOUT_MS = 12000;
+
+let fusedWorker: Worker | null | undefined;
+let fusedSeq = 0;
+let fusedInFlight = 0;
+/** 融合这条路走不通的图床（本会话内直接走 <img> 老路），键为 host；HTTP 响应到了不拉黑（见 onmessage） */
+const fusedBlockedHosts = new Set<string>();
+
+interface FusedQueued {
+  url: string;
+  host: string;
+  parts: number;
+  repair: boolean;
+  threshold?: number;
+  resolve: (r: FusedResult | null) => void;
+}
+interface FusedPending extends FusedQueued { id: number; timer: number; }
+const fusedQueue: FusedQueued[] = [];
+const fusedPending = new Map<number, FusedPending>();
+
+/** 这个 URL 的图床是否已被融合路径拉黑（CORS 不通/超时过），供渲染层决定首选哪条路 */
+export function fusedHostBlocked(url: string): boolean {
+  try { return fusedBlockedHosts.has(new URL(url).host); } catch { return false; }
+}
+
+function disposeFusedWorker(reason: string): void {
+  const w = fusedWorker;
+  fusedWorker = null;
+  try { w?.terminate(); } catch { /* ignore */ }
+  for (const p of fusedPending.values()) { window.clearTimeout(p.timer); p.resolve(null); }
+  fusedPending.clear();
+  fusedInFlight = 0;
+  while (fusedQueue.length) fusedQueue.shift()?.resolve(null);
+  if (typeof console !== "undefined") console.log("[jmd] fused worker 关闭：" + reason);
+}
+
+function ensureFusedWorker(): Worker | null {
+  if (fusedWorker !== undefined) return fusedWorker;
+  if (!offloadAvailable()) { fusedWorker = null; return null; }
+  try {
+    const w = new Worker(new URL("./scrambleWorker.ts", import.meta.url), { type: "module" });
+    w.onmessage = (e: MessageEvent<ScrambleReply>) => {
+      const reply = e.data;
+      const p = fusedPending.get(reply.id);
+      if (!p) return; // 已超时被丢弃的那一条
+      fusedPending.delete(reply.id);
+      window.clearTimeout(p.timer);
+      fusedInFlight = Math.max(0, fusedInFlight - 1);
+      bumpStat();
+      if (reply.ok && reply.bitmap) {
+        p.resolve({ bitmap: reply.bitmap, fixed: reply.fixed, bands: reply.bands });
+      } else {
+        // http 类失败 = host 可达且 CORS 通（响应可读）——不拉黑，交给 <img> 重试链；其余按 host 拉黑
+        if (reply.errorKind !== "http") fusedBlockedHosts.add(p.host);
+        p.resolve(null);
+      }
+      pumpFused();
+    };
+    w.onerror = () => disposeFusedWorker("worker onerror");
+    w.onmessageerror = () => disposeFusedWorker("worker onmessageerror");
+    fusedWorker = w;
+    return w;
+  } catch (err) {
+    fusedWorker = null;
+    if (typeof console !== "undefined") console.log("[jmd] fused worker 建不起来，走 <img>：" + String(err).slice(0, 80));
+    return null;
+  }
+}
+
+function pumpFused(): void {
+  while (fusedInFlight < FUSED_MAX_CONCURRENT && fusedQueue.length > 0) {
+    const w = ensureFusedWorker();
+    if (!w) {
+      while (fusedQueue.length) fusedQueue.shift()?.resolve(null);
+      return;
+    }
+    const next = fusedQueue.shift() as FusedQueued;
+    const id = ++fusedSeq;
+    fusedInFlight += 1;
+    const timer = window.setTimeout(() => {
+      if (!fusedPending.delete(id)) return;
+      fusedInFlight = Math.max(0, fusedInFlight - 1);
+      fusedBlockedHosts.add(next.host); // 超时按 host 拉黑：后面不再对同一图床重复烧 12 秒
+      next.resolve(null);
+      pumpFused();
+    }, FUSED_TIMEOUT_MS);
+    fusedPending.set(id, { ...next, id, timer });
+    try {
+      w.postMessage({ id, url: next.url, parts: next.parts, repair: next.repair, threshold: next.threshold });
+    } catch {
+      window.clearTimeout(timer);
+      fusedPending.delete(id);
+      fusedInFlight = Math.max(0, fusedInFlight - 1);
+      fusedBlockedHosts.add(next.host);
+      next.resolve(null);
+    }
+  }
+}
+
+/**
+ * 融合解码一页正文图：Worker 直取字节→解码→切块重排（repair 时顺带去条纹）→ 回传位图。
+ * 返回 null = 这一路走不通（无 Worker / 已拉黑 / CORS / HTTP 失败 / 超时）——调用方回落 <img> 老路，
+ * 行为与融合改造前一致；已拉黑的 host 立即返回 null，不再发请求。
+ */
+export async function decodeFusedPage(url: string, parts: number, repair: boolean, threshold?: number): Promise<FusedResult | null> {
+  if (!offloadAvailable()) return null;
+  let host = "";
+  try { host = new URL(url).host; } catch { return null; }
+  if (!host || fusedBlockedHosts.has(host)) return null;
+  return new Promise<FusedResult | null>((resolve) => {
+    fusedQueue.push({ url, host, parts, repair, threshold, resolve });
+    pumpFused();
+  });
 }

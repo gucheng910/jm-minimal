@@ -7,7 +7,7 @@
 // UI 视觉对齐现有设置页：橙品牌色 + pill chip + ghost 次按钮 + card 容器
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { getTagBlockForm, submitTagBlock, type TagBlockItem, type TagBlockState } from "../core/tagBlock";
+import { cacheBlockedTags, getTagBlockForm, submitTagBlock, type TagBlockItem, type TagBlockState } from "../core/tagBlock";
 import { pushToast } from "./toast";
 
 interface Props {
@@ -64,6 +64,7 @@ export default function TagBlockSetting({ onBusyChange }: Props) {
     setErr("");
     try {
       const data = await getTagBlockForm();
+      cacheBlockedTags(data.saved_tags);
       setState(data);
       const init: Record<string, boolean> = {};
       for (const t of data.tag_list) init[t.tag] = t.blocked;
@@ -123,6 +124,7 @@ export default function TagBlockSetting({ onBusyChange }: Props) {
     setMsg("");
     try {
       const reply = await submitTagBlock(tags);
+      cacheBlockedTags(tags);
       setMsg(reply);
       pushToast(reply || "成功设置", "ok");
       // 提交成功后立即重拉最新 cooldown

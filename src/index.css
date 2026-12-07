@@ -84,7 +84,7 @@
   --fs-body-sm: 13px;   /* 次级正文：卡片副标题、评论正文、抽屉选项 */
   --fs-body: 14px;      /* 主正文：简介、目录行、设置行、按钮 */
   --fs-title-sm: 15px;  /* 卡片标题、列表项标题 */
-  --fs-title: 16px;     /* 详情页标题、分组标题 */
+  --fs-title: 20px;     /* 详情页标题、分组标题 */
   --fs-display: 20px;   /* 页面主标题（设置页/缓存页/更新页） */
 
   /* ---- 字重（3 档）----
@@ -139,8 +139,8 @@ html { background: var(--bg); }
 [data-theme="dark"] {
   color-scheme: dark;
   --bg: #100F0F;
-  --surface: #1C1B1A;
-  --surface-2: #282726;
+  --surface: #211F1D;
+  --surface-2: #2D2A26;
   --ink: #CECDC3;
   --ink-2: #9F9D96;
   --ink-3: #878580;
@@ -815,6 +815,14 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   color: var(--brand-deep);
   font-weight: var(--fw-bold);
 }
+/* 卡片大封面形态：封面占满卡片宽度；文字卡形态：不显示封面位只留文字（省流量）
+   敏感封面处理：命中屏蔽词的封面框整框滤镜（img/canvas 同吃），长按由组件清类临时看清 */
+.form-large .thumb-box { width: 100%; height: auto; aspect-ratio: 3 / 4; }
+.form-large .thumb-box .thumb { width: 100%; height: 100%; }
+.form-text .thumb-box { display: none; }
+.form-text .list-item { background: var(--surface-2); border-radius: var(--r-md); padding: var(--s3) var(--s4); }
+.thumb-box.is-treated-blur > * { filter: blur(7px) saturate(1.05); }
+.thumb-box.is-treated-gray > * { filter: grayscale(1); }
 .thumb-fallback {
   position: absolute;
   inset: 0;
@@ -1264,6 +1272,8 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
 /* ---------- 阅读器（沉浸深色） ---------- */
 /* 常态：纯黑 + 图片，零控件；控件只在点画面时浮出（见下） */
 .reader-wrap { background: var(--reader-bg); color: var(--reader-ink); min-height: var(--vh100); padding-bottom: 0; }
+/* 阅读器图片背景（appearance 的 --reader-bg-shorthand 注入时）：图上下蒙版由 JS 算好写进变量 */
+.reader-wrap { background: var(--reader-bg-shorthand, var(--reader-bg)); }
 /* 标题只在控制条里显示；这里留 sr-only（保留文本，测试与读屏仍可读） */
 .reader-title {
   position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
@@ -1522,6 +1532,15 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
 .jm-figure[data-known][data-ready] > .scramble-canvas { animation: none; }
 .jm-single-wrap[data-ready] > .jm-single,
 .jm-single-wrap[data-ready] > .scramble-canvas { animation: jm-img-in 140ms var(--ease-out) both; }
+/* 单页方向滑入：前进从右滑入、后退镜像（180ms）；快速连点由 JS 置 data-dir=none 只淡入（防动画堆积） */
+@keyframes jm-page-next { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: none; } }
+@keyframes jm-page-prev { from { opacity: 0; transform: translateX(-24px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: no-preference) {
+  .jm-single-wrap[data-dir="next"][data-ready] > .jm-single,
+  .jm-single-wrap[data-dir="next"][data-ready] > .scramble-canvas { animation: jm-page-next 180ms var(--ease-out) both; }
+  .jm-single-wrap[data-dir="prev"][data-ready] > .jm-single,
+  .jm-single-wrap[data-dir="prev"][data-ready] > .scramble-canvas { animation: jm-page-prev 180ms var(--ease-out) both; }
+}
 /* 阅读区关掉浏览器自带的滚动锚定：高度自校正由 JS 的 keepAnchor 负责，
    两层同时补偿会叠加成"跳两次"（部分内核还没有这个特性，关了也不影响） */
 .reader-wrap, .jm-figure, .jm-single-wrap { overflow-anchor: none; }
@@ -1851,10 +1870,9 @@ button.ghost.danger { color: var(--err); border-color: var(--line-strong); }
   height: 64px;
   margin: 0 auto var(--s4);
   border-radius: var(--r-lg);
-  /* v3.17：原来是 `0 8px 22px rgba(20,22,28,0.16)` —— 偏冷的投影色压在暖色卡片上。
-     改成暖中性（与 --sh-2 同源），再加一道 --line 的发丝边：这个 PNG 自带白底，
-     在 #FFFCF0 的卡上原本是一块"浮着的纯白"，加边之后读成"有意摆放的应用图标"。 */
-  box-shadow: 0 0 0 1px var(--line), 0 8px 22px rgba(16, 15, 15, 0.14);
+  /* v3.19：图标 PNG 已去白底透明化（public/icons/icon-192.png，备份 .bak），不再需要发丝边描白框，
+     只留暖中性柔影即可读成"摆在卡上"。 */
+  box-shadow: 0 6px 18px rgba(16, 15, 15, 0.10);
   display: block;
   object-fit: cover;
 }
@@ -2350,7 +2368,7 @@ button.ghost.danger { color: var(--err); border-color: var(--line-strong); }
 }
 ::view-transition-old(root),
 ::view-transition-new(root) {
-  animation-duration: 0.3s;
+  animation-duration: 340ms;
   animation-timing-function: cubic-bezier(0.32, 0.72, 0.35, 1);
   animation-fill-mode: both;
 }
@@ -2358,6 +2376,63 @@ html[data-nav="push"]::view-transition-old(root) { animation-name: jmNavOutLeft;
 html[data-nav="push"]::view-transition-new(root) { animation-name: jmNavInRight; }
 html[data-nav="pop"]::view-transition-old(root) { animation-name: jmNavOutRight; }
 html[data-nav="pop"]::view-transition-new(root) { animation-name: jmNavInLeft; }
+/* 共享元素（封面 morph）：比根级推拉略长一拍（360ms），让图片落位成为转场的收尾动作；
+   命名规则见 AlbumCard.nameCoverForTransition / AlbumDetail 头图 effect */
+::view-transition-group(*) {
+  animation-duration: 360ms;
+  animation-timing-function: cubic-bezier(0.2, 0.9, 0.25, 1);
+}
+
+/* 详情入场编排：信息块依次浮起（28ms 步梯、上限 168ms）。编辑态（data-drag-list）不参与；
+   含头图的块整块豁免——它由共享元素转场接管，叠 rise 会让 morph 目标在动画中位移、
+   且新快照可能抓到未起播的透明帧（:has 不支持的老内核整条规则作废，头图块照常 rise，无 VT 时无冲突） */
+/* 简介卡片形态（detailLayout 的 desc 形态）：底色卡片容器，与周围信息块分开 */
+.d-desc[data-form="card"] { background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-md); padding: var(--s3) var(--s4); }
+/* 详情头图氛围层：封面本身高斯模糊铺底（同 URL 走缓存，不多一趟网络）；低配关 */
+.d-hero { position: relative; }
+.d-hero-ambient {
+  position: absolute; inset: -20px -16px -8px; width: calc(100% + 32px); height: calc(100% + 28px);
+  object-fit: cover; filter: blur(26px) saturate(1.3) brightness(0.94); opacity: 0.5;
+  pointer-events: none; z-index: 0;
+  -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent 98%);
+  mask-image: linear-gradient(to bottom, #000 55%, transparent 98%);
+}
+.d-hero > *:not(.d-hero-ambient) { position: relative; z-index: 1; }
+[data-lowfx="1"] .d-hero-ambient { display: none; }
+
+/* 状态层四件套：图标圆环 + 标题 + 说明 + 操作（FeedError / 搜索空态共用） */
+.state-box { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--s2); padding: var(--s6) var(--s4); }
+.state-ico { width: 44px; height: 44px; border-radius: 50%; background: var(--surface-2); color: var(--ink-2); display: flex; align-items: center; justify-content: center; font-size: var(--fs-title); }
+.state-title { font-size: var(--fs-body); font-weight: var(--fw-bold); color: var(--ink); }
+.state-desc { font-size: var(--fs-sm); color: var(--ink-2); line-height: 1.6; max-width: 32em; }
+@keyframes detail-rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .detail-card:not([data-drag-list]) > * {
+    animation: detail-rise 260ms var(--ease-out) both;
+  }
+  .detail-card:not([data-drag-list]) > *:nth-child(2) { animation-delay: 28ms; }
+  .detail-card:not([data-drag-list]) > *:nth-child(3) { animation-delay: 56ms; }
+  .detail-card:not([data-drag-list]) > *:nth-child(4) { animation-delay: 84ms; }
+  .detail-card:not([data-drag-list]) > *:nth-child(5) { animation-delay: 112ms; }
+  .detail-card:not([data-drag-list]) > *:nth-child(6) { animation-delay: 140ms; }
+  .detail-card:not([data-drag-list]) > *:nth-child(n+7) { animation-delay: 168ms; }
+  .detail-card:not([data-drag-list]) > *:has(.d-cover-box) { animation: none; }
+}
+/* 全局外观面板：取色器与档案行 */
+.ts-colors { display: flex; gap: 14px; margin-top: 10px; flex-wrap: wrap; }
+.ts-color { display: inline-flex; align-items: center; gap: 7px; font-size: var(--fs-sm); color: var(--ink-2); cursor: pointer; }
+.ts-color input[type="color"] { width: 44px; height: 30px; padding: 2px; border: 1px solid var(--line); border-radius: var(--r-sm); background: none; cursor: pointer; }
+.ts-bgimg { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; align-items: flex-start; }
+.ts-profile-name { flex: 1; min-width: 140px; }
+.ts-profile-row { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-top: 1px solid var(--line); font-size: var(--fs-sm); }
+.ts-profile-name2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.ts-profile-date { color: var(--ink-3); flex: none; }
+.ts-search { width: 100%; margin-bottom: 10px; }
+.ts-panel[data-q="1"] .ts-sec { display: none; }
+.ts-panel[data-q="1"] .ts-sec[data-hit="1"] { display: block; }
 
 /* 🚨 根级 View Transition 在跑时，本应用自己的过渡必须让位（2026-09-24 真机"进入详情不丝滑"的根因）：
    VT 的"新快照"是在 DOM 更新后立刻抓的。若此刻搜索层还在退场途中（translateX 0→100%）、
@@ -2717,7 +2792,7 @@ svg.ic.sm { width: 15px; height: 15px; }
    ⚠️ 改宽高必须同步改 core/detailStyle.ts 的 DEFAULT_DETAIL_STYLE.cover（104 → 120），
    否则"默认零 DOM 差异"红线被破坏：配置说 104、CSS 画 120，滑块与渲染不一致。 */
 .d-cover-box {
-  position: relative; width: 120px; height: 160px; flex: none;
+  position: relative; width: 144px; height: 192px; flex: none;
   border-radius: var(--r-md); overflow: hidden;
   background: var(--thumb-fill);   /* 暗色由 1.5.2 补齐的 --thumb-fill 接管（B3/R2） */
 }
@@ -2909,6 +2984,8 @@ svg.ic.sm { width: 15px; height: 15px; }
 
 /* 分组行：浅灰面 + 1px 内分隔，不用边框 */
 .group { background: var(--surface); border-radius: var(--r-lg); overflow: hidden; margin-bottom: var(--s4); }
+/* 暗色表面分离：分组卡与底色只差几档明度时易糊成一片，暗色下给一道发丝边（亮色维持无边） */
+[data-theme="dark"] .group { border: 1px solid var(--line); }
 .grow {
   display: flex; align-items: center; gap: 12px; width: 100%;
   /* 四边统一 16px：原来左右 18px、上下 15px 不统一，行高 ~52px → ~50px */
@@ -2931,9 +3008,9 @@ svg.ic.sm { width: 15px; height: 15px; }
 .catfade {
   position: absolute; right: -2px; top: 0; bottom: 12px; width: 30px;
   pointer-events: none;
-  background: linear-gradient(to right, rgba(242, 240, 229, 0), var(--bg));
+  /* 起始色走 --bg-fade（底色的全透明版，配色派生注入）：自定义底色时渐隐带不再露出原纸色块 */
+  background: linear-gradient(to right, var(--bg-fade, transparent), var(--bg));
 }
-[data-theme="dark"] .catfade { background: linear-gradient(to right, rgba(16, 15, 15, 0), var(--bg)); }
 .morebtn {
   display: inline-flex; align-items: center; gap: 5px; flex: none;
   /* 与分类文字的中线对齐：tabs 上留 4px、按钮上留 5px，两者文字中心都落在 ~14px */
@@ -4452,7 +4529,7 @@ html[data-scale-font="sm"] {
   --fs-body-sm: 12px;
   --fs-body: 13px;
   --fs-title-sm: 14px;
-  --fs-title: 15px;
+  --fs-title: 19px;
   --fs-display: 18px;
 }
 html[data-scale-font="lg"] {
@@ -4461,7 +4538,7 @@ html[data-scale-font="lg"] {
   --fs-body-sm: 14px;
   --fs-body: 15px;
   --fs-title-sm: 16px;
-  --fs-title: 17px;
+  --fs-title: 21px;
   --fs-display: 22px;
 }
 /* 顶栏品牌位是阶梯外的 18px（比详情页标题大一档的品牌强调，见 .top-title 的注释），

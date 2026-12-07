@@ -18,7 +18,7 @@ import type { NativeUpdSnapshot } from "./updateAndroid";
 
 function snap(patch: Partial<NativeUpdSnapshot> = {}): NativeUpdSnapshot {
   return {
-    phase: "idle", version: "", notes: "", pageUrl: "", assetUrl: "", ipaUrl: "",
+    phase: "idle", version: "", notes: "", pageUrl: "", assetUrl: "", assetSize: 0, ipaUrl: "",
     channel: "", percent: -1, fileSize: 0, error: "",
     ...patch
   };
@@ -86,5 +86,45 @@ describe("check({ silent })：静默检查不留痕", () => {
     expect(silent.error).toBe("");
     const loud = await nativeUpdate.check();
     expect(loud.error).toContain("404");
+  });
+});
+
+describe("check：api.github.com 直连不通时走镜像代理（国内网络常态）", () => {
+  beforeEach(() => { nativeUpdate.forget(); localStorage.clear(); });
+  afterEach(() => { vi.unstubAllGlobals(); nativeUpdate.forget(); });
+
+  const releaseResponse = (tag: string) => ({
+    ok: true, status: 200,
+    json: async () => ({
+      tag_name: tag, html_url: "https://example.test/rel", body: "",
+      assets: [
+        { name: "jm-minimal-modern-9.9.9.apk", browser_download_url: "https://example.test/modern.apk", size: 4242424 },
+        { name: "jm-minimal-compat-9.9.9.apk", browser_download_url: "https://example.test/compat.apk", size: 4596062 },
+      ],
+    }),
+  });
+
+  it("直连被拒后改走 gh-proxy.com 代理拿到新版本，并记下资产 size", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", (u: string | URL | Request) => {
+      const url = String(u);
+      urls.push(url);
+      if (url.startsWith("https://api.github.com/")) return Promise.reject(new Error("network down"));
+      if (url.startsWith("https://gh-proxy.com/https://api.github.com/")) return Promise.resolve(releaseResponse("v9.9.9"));
+      return Promise.reject(new Error("unexpected url: " + url));
+    });
+    const s = await nativeUpdate.check();
+    expect(s.phase).toBe("available");
+    expect(s.version).toBe("9.9.9");
+    expect(s.assetUrl).toBe("https://example.test/modern.apk");
+    expect(s.assetSize).toBe(4242424); // 下载完核对完整性要用它，下游（runChannel）读的就是这个字段
+    expect(urls.some((u) => u.includes("gh-proxy.com"))).toBe(true);
+  });
+
+  it("全部通道失败（含镜像）仍按失败收场，静默时不留痕", async () => {
+    vi.stubGlobal("fetch", () => Promise.reject(new Error("network down")));
+    const s = await nativeUpdate.check({ silent: true });
+    expect(s.phase).toBe("idle");
+    expect(s.error).toBe("");
   });
 });

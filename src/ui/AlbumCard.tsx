@@ -2,6 +2,8 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { decodeCover, drawCover, imageOffloadAvailable, warmCover } from "../core/imageOffload";
 import { albumCoverUrl } from "../core/coverUrl";
+import { isLowFx } from "../core/lowfx";
+import { albumMatchesBlocked, loadBlockedTags } from "../core/tagBlock";
 import { DEFAULT_LIST_LAYOUT, listSubtitle } from "../core/listLayout";
 import type { ListLayoutConfig } from "../core/listLayout";
 import type { AlbumSummary } from "../core/types";
@@ -10,7 +12,7 @@ import type { AlbumSummary } from "../core/types";
 // 这里 re-export 保持历史导入路径不变（ContentView / AlbumDetail 都从这里取）。
 export { albumCoverUrl };
 
-function Cover({ url, alt }: { url?: string; alt: string }) {
+function Cover({ url, alt, treatment }: { url?: string; alt: string; treatment?: "blur" | "gray" | null }) {
   const [tries, setTries] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -22,6 +24,10 @@ function Cover({ url, alt }: { url?: string; alt: string }) {
    */
   const [useImg, setUseImg] = useState(() => !imageOffloadAvailable());
   const boxRef = useRef<HTMLSpanElement | null>(null);
+  /** 敏感封面长按临时看清（3 秒后恢复模糊） */
+  const [revealed, setRevealed] = useState(false);
+  const revealTimer = useRef<number | null>(null);
+  useEffect(() => () => { if (revealTimer.current) window.clearTimeout(revealTimer.current); }, []);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const full = url || "";
   const dead = tries >= 6; // 超过恢复上限才永久占位（重挂载/刷新会重新开始）
@@ -83,7 +89,16 @@ function Cover({ url, alt }: { url?: string; alt: string }) {
     timer.current = window.setTimeout(() => setTries((t) => t + 1), delay);
   };
   return (
-    <span className="thumb-box" ref={boxRef}>
+    <span
+      className={"thumb-box" + (treatment && !revealed ? " is-treated-" + treatment : "")}
+      ref={boxRef}
+      onContextMenu={treatment ? (e) => {
+        e.preventDefault();
+        setRevealed(true);
+        if (revealTimer.current) window.clearTimeout(revealTimer.current);
+        revealTimer.current = window.setTimeout(() => setRevealed(false), 3000);
+      } : undefined}
+    >
       {useImg ? (
         <img ref={imgRef} className={"thumb" + (loaded ? " in" : "")} key={src} src={src} alt={alt} loading="lazy" decoding="async"
           style={dead ? { opacity: 0 } : undefined}
@@ -138,6 +153,21 @@ function prefetchViaImg(url: string): void {
   } catch { /* ignore */ }
 }
 
+/** 共享元素转场命名：只给被点卡片的封面框命名，900ms 后自动清除（防残留命名污染下一次转场）。
+ *  无 View Transitions 的内核直接跳过（命名无处生效）；低配同样跳过（快照有位图成本）。 */
+let coverNameTimer = 0;
+function nameCoverForTransition(root: HTMLElement): void {
+  try {
+    if (isLowFx()) return;
+    if (!("startViewTransition" in document)) return;
+    const box = root.querySelector<HTMLElement>(".thumb-box");
+    if (!box) return;
+    box.style.setProperty("view-transition-name", "jm-cover");
+    if (coverNameTimer) window.clearTimeout(coverNameTimer);
+    coverNameTimer = window.setTimeout(() => { box.style.setProperty("view-transition-name", ""); coverNameTimer = 0; }, 900);
+  } catch { /* ignore */ }
+}
+
 export const AlbumCard = memo(function AlbumCard({ album, onOpen, onRemove, layout, skeleton }: {
   album: AlbumSummary;
   onOpen: (a: AlbumSummary) => void;
@@ -159,9 +189,11 @@ export const AlbumCard = memo(function AlbumCard({ album, onOpen, onRemove, layo
    */
   skeleton?: boolean;
 }) {
-  const subtitle = listSubtitle(layout || DEFAULT_LIST_LAYOUT, album);
+  const cfg = layout || DEFAULT_LIST_LAYOUT;
+  const subtitle = listSubtitle(cfg, album);
+  const treated = cfg.coverTreatment !== "off" && albumMatchesBlocked(album, loadBlockedTags()) ? cfg.coverTreatment : null;
   return (
-    <button className="list-item" onClick={() => onOpen(album)}>
+    <button className="list-item" data-album-id={String(album.id)} onClick={(e) => { nameCoverForTransition(e.currentTarget); onOpen(album); }}>
       {skeleton ? (
         /* 与 Cover 的失败回退层同构：.thumb-box（有尺寸）+ .thumb-fallback（铺满 + 居中文字）。
            刻意**不**走 Cover：连 albumCoverUrl 都不调用，杜绝任何真实封面请求。 */
@@ -169,7 +201,7 @@ export const AlbumCard = memo(function AlbumCard({ album, onOpen, onRemove, layo
           <span className="thumb-fallback"><span>{album.name}</span></span>
         </span>
       ) : (
-        <Cover url={albumCoverUrl(album)} alt={album.name} />
+        <Cover url={albumCoverUrl(album)} alt={album.name} treatment={treated} />
       )}
       {onRemove && (
         <span

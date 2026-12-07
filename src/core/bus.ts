@@ -98,6 +98,7 @@ export interface AppEvents {
    * 不需要任何组件跟着重渲染。
    */
   "jm:themeScale": undefined;
+  "jm:appearance": boolean;
   /**
    * 请求外壳**重新读一次**深色模式偏好（真值在 localStorage 的 UI_KEYS.theme）。
    * 目前唯一的触发者是「外观备份导入」：它把 theme 键写回 localStorage，
