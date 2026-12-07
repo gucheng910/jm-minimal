@@ -17,8 +17,8 @@
 |---|---|---|
 | `jm-minimal-modern-2.4.0.apk` | Android 7.0+，系统 WebView 80+（绝大多数机型） | [下载](https://github.com/gucheng910/jm-minimal/releases/download/v2.4.0/jm-minimal-modern-2.4.0.apk) |
 | `jm-minimal-compat-2.4.0.apk` | Android 6.0+，系统 WebView 57+（老机型 / 无法更新 WebView） | [下载](https://github.com/gucheng910/jm-minimal/releases/download/v2.4.0/jm-minimal-compat-2.4.0.apk) |
-| `jm-minimal-portable-2.4.0.exe` | Windows 7+ x64（免安装便携版） | [下载](https://github.com/gucheng910/jm-minimal/releases/download/v2.4.0/jm-minimal-portable-2.4.0.exe) |
-| `jm-minimal-setup-2.4.0.exe` | Windows 7+ x64（NSIS 安装包） | [下载](https://github.com/gucheng910/jm-minimal/releases/download/v2.4.0/jm-minimal-setup-2.4.0.exe) |
+| `jm-minimal-portable-2.4.0.exe` | Windows 10+ x64（免安装便携版） | [下载](https://github.com/gucheng910/jm-minimal/releases/download/v2.4.0/jm-minimal-portable-2.4.0.exe) |
+| `jm-minimal-setup-2.4.0.exe` | Windows 10+ x64（NSIS 安装包） | [下载](https://github.com/gucheng910/jm-minimal/releases/download/v2.4.0/jm-minimal-setup-2.4.0.exe) |
 | `jm-minimal-ios-2.4.0.ipa` | iOS 16+（**未签名**，需 SideStore / 自签工具安装） | [下载](https://github.com/gucheng910/jm-minimal/releases/download/v2.4.0/jm-minimal-ios-2.4.0.ipa) |
 
 > **两个安卓包怎么选**：能正常更新 WebView 就用 **modern**；老机器或 WebView 停在 57~79 用 **compat**（ES5 产物、关闭动效、不含去条纹，优先保证流畅）。WebView 低于 57 请先更新「Android System WebView」。HarmonyOS 2~4 两个包都能装，HarmonyOS NEXT 不再兼容 APK。打不开或白屏：先更新 WebView，仍不行换 compat 包。
