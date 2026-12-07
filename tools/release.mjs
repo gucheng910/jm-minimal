@@ -1,11 +1,4 @@
 #!/usr/bin/env node
-// 工作副本保护：发布只能在原仓库 E:\JMClient 执行（副本改动先回同步过去）
-if (!/^[Ee]:[\\/]JMClient$/i.test(process.cwd())) {
-  if (process.argv.slice(2).some((a) => a === "--publish" || a === "--verify-only")) {
-    console.error("工作副本禁止发布（当前目录：" + process.cwd() + "），请在 E:\\JMClient 执行。");
-    process.exit(1);
-  }
-}
 /**
  * tools/release.mjs —— JM极简版发版一条龙
  *
@@ -54,6 +47,18 @@ const log = (...a) => console.log(...a);
 const step = (t) => log("\n" + "=".repeat(4) + " " + t);
 const die = (msg) => { console.error("\n[失败] " + msg); process.exit(1); };
 const exe = (name) => (IS_WIN ? name + ".cmd" : name);
+
+/**
+ * 工作副本保护：发布只能在**仓库根**执行（从别处拷出来的工作副本没有 .git，
+ * 容易把改动发到错误的地方）。只做一次廉价判定，且不打印任何本机路径。
+ */
+function assertRepoRoot() {
+  if (!PUBLISH && !VERIFY_ONLY) return;
+  if (!existsSync(path.join(ROOT, ".git"))) {
+    die("请在仓库根目录执行发布（当前目录不是 git 仓库）。");
+  }
+}
+assertRepoRoot();
 
 // Windows 上 .cmd/.bat 必须经 cmd /c 启动（Node 20+ 不允许直接 spawn .cmd）
 function shellOf(cmd, args) {

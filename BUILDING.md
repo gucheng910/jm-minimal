@@ -14,14 +14,14 @@
 
 | 文档 | 内容 | 什么时候看 |
 |---|---|---|
-| **docs/00-索引与逆向资源导航.md** | 全库地图：文档阅读顺序 + 归档清单 + 原 app 逆向资料(E:/JMComic-RE)入口 | 新接手/找文件优先 |
+| **docs/00-索引与逆向资源导航.md** | 全库地图：文档阅读顺序 + 归档清单 + 原 app 逆向资料（本机旁库）入口 | 新接手/找文件优先 |
 | docs/01-新版客户端设计.md | 架构与协议总纲（host 解密/Token/AES 响应） | 想改 core/API 层 |
 | docs/03~08、11、12、17、18、21、23 | 里程碑与模块实录（登录/内容流/阅读器/连载/账号/社区/UI 迭代等；顶部已标现状） | 改对应模块前 |
 | docs/09-线路与圖源协议实现.md、docs/14-移动壳与路由.md | 合并页：线路/圖源/测速；移动壳与路由（旧 09+10、14+15 已归档） | 线路/壳层 |
 | **docs/26~31** | 26 去条纹原理与实现、27 作者/标签特殊搜索页、**28 同书多话合并+离线元数据+离线详情页**、29 阅读器内弹窗（更快的源/换话/选话缓存）、30 1.7.2 回归定位与修复、**31 真机压测记录** | 改阅读器/缓存/离线前 |
 | docs/24-阅读器页进度浮标与计数器修复.md、docs/25-收藏足迹点击无响应修复.md | 1.4.1/1.4.2 具体修复记录 | 回归/阅读器 |
 | docs/_archive/ | 已归档历史文档（旧 02/09/10/13/14/15/16 等），内容保留 | 考古/追溯 |
-| **E:/JMComic-RE/（本机旁库）** | 原 app 逆向工作区（2.1.5 基线 + 2.1.6 差异）：APK/apktool/jadx/40-notes 协议报告/99-scripts | 需要“原版怎么实现”的事实依据；**官方出新版先读 40-notes/08** |
+| **逆向旁库（本机目录，不随仓库分发）** | 原 app 逆向工作区（2.1.5 基线 + 2.1.6 差异）：APK/apktool/jadx/40-notes 协议报告/99-scripts | 需要“原版怎么实现”的事实依据；**官方出新版先读 40-notes/08** |
 | README.md | 给用户的下载说明（表格链接约定与本手册 §5.3 绑定） | 发版前核对 |
 | 本机 AGENTS.md（机器记忆，DSH ~/.dsh 相关目录） | 网络/hosts/gh/工具链等本机环境事实 | 网络相关操作前 |
 | **本文 BUILDING.md** | 发版全流程 + 命令 + 坑 | 每次发版 |
@@ -63,8 +63,8 @@
 
 | 位置 | 文件 | 现值 | 影响 |
 |---|---|---|---|
-| PC + 前端 | package.json → version | 2.3.8 | 安装包命名、latest.yml version、electron-updater 比较基准；vite 构建时注入 __APP_VERSION__（vite.config.ts）→ 前端 LOCAL_VERSION |
-| Android | android/app/build.gradle → defaultConfig | versionName 2.3.8 / versionCode 89 | APK 版本；Android 应用内更新比较的 LOCAL_VERSION（原生 versionName 优先） |
+| PC + 前端 | package.json → version | 2.4.0 | 安装包命名、latest.yml version、electron-updater 比较基准；vite 构建时注入 __APP_VERSION__（vite.config.ts）→ 前端 LOCAL_VERSION |
+| Android | android/app/build.gradle → defaultConfig | versionName 2.4.0 / versionCode 90 | APK 版本；Android 应用内更新比较的 LOCAL_VERSION（原生 versionName 优先） |
 
 > ⚠️ **现值以本表为准**：package.json `2.3.0` / build.gradle `versionName 2.3.0` + `versionCode 81`。
 > （2026-10-15 更新：2.2.7 → **2.3.0** —— 这批工作（四个页面的自定义 UI、详情页编辑器拖拽手感与行内落位）
@@ -302,7 +302,7 @@ node tools/release.mjs 2.3.0 --publish --notes <说明文件>
 ### 5.1 新版本首次发布（推荐 gh，一条命令传全部）
 
 ```bash
-cd E:/JMClient
+cd jm-minimal
 # 先把 §3.2 的 PC 产物与 §4 的 APK 按 §5.3 改名准备好，再：
 gh release create v1.4.1 ^
   "release-pc/jm-minimal-setup-1.4.1.exe" ^
@@ -526,7 +526,7 @@ gh auth status && gh release view v1.4.1 --repo gucheng910/jm-minimal --json ass
 
 1. **先探服务端**：`GET /setting` 看 `jm3_version` / `jm3_version_info`（脚本样例：JMClient/_archive/probe-setting-216.mjs）。
    若只是官方 UI 更新，协议通常不动。
-2. **再比 APK**（工作区 E:/JMComic-RE）：
+2. **再比 APK**（本机逆向旁库）：
    ```bash
    # 取包：官方直链比 GitHub 快（字节一致）
    #   https://comic18j-jjeg.cc/static/jmapp3apk/JMComic3v<版本>.apk
@@ -539,5 +539,5 @@ gh auth status && gh release view v1.4.1 --repo gucheng910/jm-minimal --json ass
 4. **结论落到 JMClient**：
    - 协议/密钥/端点变了 → 改 `src/core/{constants,crypto,api,host}.ts`，并升 `APP_VERSION`；
    - 只是 UI 变了 → 只把 `APP_VERSION` 对齐到官方版本即可（否则抽屉里会误报"官方协议已更新"）；
-   - 记一份差异分析到 E:/JMComic-RE/40-notes/（样例：`08-2.1.6版本差异分析.md`）。
+   - 记一份差异分析到旁库的 40-notes/（样例：`08-2.1.6版本差异分析.md`）。
 5. **验证**：`npm test` + `npm run e2e`（e2e 的协议漂移用例用桩里更高的 jm3_version 触发）。

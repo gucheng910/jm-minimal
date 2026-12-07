@@ -1,6 +1,6 @@
 {
   "name": "jm-client",
-  "version": "2.3.8",
+  "version": "2.4.0",
   "private": true,
   "type": "module",
   "scripts": {
