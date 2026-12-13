@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https:; object-src 'none'; base-uri 'self';" />
     <!-- 主题色（状态栏 / 浏览器外框）：**只留一条，由 JS 按「实际生效」的主题维护**。
          原来这里是两条 media="(prefers-color-scheme: …)" 的 meta —— 那只能跟随**系统**主题，
          而本 App 的主题是用户可以覆盖的（抽屉里的「深色模式」；core/theme.ts 的规则是
@@ -31,7 +32,7 @@
     </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root"><div style="max-width:476px;margin:15vh auto 0;padding:0 20px;font:14px/1.75 -apple-system,'Segoe UI',Roboto,sans-serif;color:#100F0F;background:#F2F0E5;text-align:center"><p style="color:#575653">加载中…</p></div></div>
     <!-- 老内核兜底：模块脚本与 legacy 包都要求 Promise/fetch 等基础能力；
          完全不具备时给出可读提示，而不是白屏（ES5 语法，老引擎也能执行） -->
     <div id="jm-old-webview" hidden>

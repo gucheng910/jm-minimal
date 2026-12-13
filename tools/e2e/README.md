@@ -39,6 +39,7 @@ npm run build:compat && npm run e2e:compat    # 兼容包（老内核）自检�
 | `driver-readinit.js` | 正文预取（docs/35 §3、docs/36 §4）：① 详情页停留 1.3s 后 `comic_read` 已发出，点「立即阅读」**不再新增请求**、首图 < 800ms；② 手快（比 600ms 预取更快点阅读）**只许 1 次** `comic_read` —— 点阅读必须撤销预取定时器，否则会重复请求一次完整页列表 |
 | `driver-bookread.js` | 连载的**书级详情**（aid=910001：书 id 不在 `series[]` 里）点阅读：预取的是第 1 话 910011、**不许**拿书 id 发 `comic_read`、点阅读进阅读器且不重复请求、退出后目录「在读」在 910011、重进按钮变「继续阅读」（docs/36） |
 | `driver-chapterready.js` | 连载点阅读**不等书级补全**（docs/36 §4）：把 `album?<书id>` 拖 4s，断言首图仍 < 2.5s；并自检"点阅读那一刻书级请求确实还在途"（否则延迟键没命中，用例会假绿） |
+| `driver-net.js` | 网络层 hedge（`?jmstub=1`）：把「当前线路」注入 4s 延迟 + 永久断开（抛 TypeError，模拟网络层断开）、备份线路 20ms，然后打一次真实业务 GET `/album`。断言首个回包 < 1500ms、`window.__jmNet.snapshot()` 里有 `via:'hedge'` 样本（且 host 是备份线路）、并发同 key GET 只打一轮（single-flight）。**net 层没接进 `api.ts` 时如实报红**，不伪造通过 |
 | `driver-entry.js` | 进入详情页的转场：① 搜索层 → 详情时，搜索层与详情页必须在 VT 期间**瞬间到位**（否则 VT 的"新快照"抓到"搜索层仍盖着屏幕"的中间态 → 读者看不到详情推入，观感"不丝滑"）；② 在搜索层**连点两张卡片**后只按一次返回必须回到搜索层（否则等于多压了一层详情 → "点多了错乱"）；顺带记录 rAF 帧耗时会话值（>32ms 帧数） |
 | `driver-rapid.js` | 手快/连点时转场不许硬跳：以 rAF 采样搜索层/详情页位置算**速度**（px/ms），>12px/ms 记为硬跳（缓动 `cubic-bezier(0.2,0.9,0.25,1)` 峰速约 6px/ms，实测冲淡到 7.4；真正的"动画被吞掉"是 16~22）。覆盖三种时序：进入详情后 80ms 就返回、打开搜索层后 80ms 就返回、搜索层连点两张卡片 + 连按两次返回。守的是 2026-09-24 那次"多次快速点击后偶现动效问题"：入场用 keyframes 时，动画被移除会瞬间回到底位（实测 `sr 85→420` 一帧内 = 16px/ms），改为 transition（可被打断、从当前位移续播）后消失 |
 | `driver-scrollleak.js` | 列表位置记忆不许被污染：**进详情返回后，列表必须回到离开时的 window.scrollY**。守的是 2026-09-24 那个"又出现的老 bug"——`openDetail` 里 `if (from === "list") saveScrollTarget(window.scrollY)` 缺 mode 守卫，而详情页的「相关漫画」也走 `from="list"`，于是**详情页的滚动量被当成列表位置存了起来**，返回时列表被滚到那个值（看起来像"外面的列表自己滚动"）。用例对比 H2 正常返回 与 H1 经「相关漫画」返回，并断言详情页里 `.list-item` 不在 DOM（排除"后面还挂着一份列表"这条解释） |
@@ -53,6 +54,9 @@ npm run build:compat && npm run e2e:compat    # 兼容包（老内核）自检�
 
 桩数据开关（拼在 URL 上）：`?e2eauth=1` 过期会话、`?e2ecache=1` 预置「已缓存 2 话的连载书」、
 `?e2epaid=1` 种已登录会话（付费购买用例需要登录才会出现购买入口）；
+`?jmstub=1` 是 **driver-net 专用**的网络故障注入环境：桩多给一条线路（hedge 的备份）、
+装 `window.__netStub`（`setHostDelay / setHostFail / clear`）并记录 `window.__netHits`；
+不带这个 query 时以上全部不启，其它套件行为逐字不变。
 连载桩 `/album?id=90000{1,2,3}` 刻意复刻真实形状——**话级 payload 的 author/description 为空**，
 用来验证书级补全逻辑。
 

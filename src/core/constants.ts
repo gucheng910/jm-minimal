@@ -1,12 +1,13 @@
-// 协议常量（来自对原客户端 v2.1.6 的逆向验证；2.1.5→2.1.6 协议层无变化，仅前端 UI 改动）
-export const APP_VERSION = "2.1.6";
+// 协议常量（来自对原客户端 2.1.15 的逆向验证：2.1.5→2.1.15 协议层无破坏性变化，
+// 只新增 confirm / videos/filter / bonus* 六个端点；详见 E:/JMComic-RE/40-notes/09-2.1.15版本差异分析.md）
+export const APP_VERSION = "2.1.15";
 export const TOKEN_SECRET = "185Hcomic3PAPP7R";
 export const CONTENT_SECRET = "18comicAPPContent";
 export const HOST_KEY_SECRET = "diosfjckwpqpdfjkvnqQjsik";
 export const SESSION_TTL_MS = 60 * 60 * 1000;
 
 /** 出包标识（诊断用，每次发布更新） */
-export const BUILD_TAG = "v20261207-2.4.0";
+export const BUILD_TAG = "v20261213-2.4.8";
 /**
  * 当前客户端版本号（由 UpdateSection / 侧边栏版本信息共用）。
  * 构建时由 vite.config.ts 的 define 从 package.json 注入 __APP_VERSION__，
@@ -66,7 +67,9 @@ export const STORAGE_KEYS = {
   token: "jwttoken",
   lang: "lang",
   account: "memberAccount",
-  authExpiry: "authExpiry"
+  authExpiry: "authExpiry",
+  /** 会话被服务端判定失效的时刻（见 storage.authStale）。与 token 分开：token 还在 ≠ 会话还活着 */
+  authStale: "authStaleAt"
 } as const;
 // ---- UI 共享常量（架构收敛：列表排序 / 榜单 / 本地存储键） ----
 /** 官方接口每页条数（latest / search / week 一致） */
@@ -121,7 +124,9 @@ export const UI_KEYS = {
   /** 配置档案库（命名档案集合）；见 core/profiles.ts */
   profiles: "jmclient.profiles.v1",
   /** 外观修改撤销栈（整栈快照环形存储）；见 core/undo.ts */
-  undo: "jmclient.undo.v1"
+  undo: "jmclient.undo.v1",
+  /** 注册未完成（待填邮箱验证码）的暂存：{username,email,resendUntil}；见 core/regPending.ts */
+  regPending: "jmclient.regPending.v1"
 } as const;
 
 /**
@@ -145,6 +150,20 @@ export const LINE_FAIL_STREAK = 4;
 
 /** 劣化自愈的最小间隔：弱网下避免反复重测把带宽吃光 */
 export const HEAL_COOLDOWN_MS = 5 * 60 * 1000;
+
+// ---- 网络路由（core/net/*）特性开关 ----
+// 默认开、且集中在这里：真机发现异常时改这一处即可回退到旧行为，不必回滚整块 net 层。
+
+/** hedged request：幂等 GET 在主线路迟迟不出首字节时并发一条备份线路，谁先回用谁（POST 永不 hedge） */
+export const NET_HEDGE_ENABLED = true;
+/** hedge 的兜底触发延迟（ms）：主线路超过这么久还没 settle 才发备份；路由器有 p90 时用更紧的值 */
+export const NET_HEDGE_MIN_MS = 300;
+/** 同 key 并发 GET 合流（single-flight）：详情页与预取同时挂载时只打一次请求 */
+export const NET_SINGLE_FLIGHT_ENABLED = true;
+/** 条件请求：缓存条目带 ETag/Last-Modified 时用 If-None-Match 重校验，304 直接复用旧数据 */
+export const NET_ETAG_ENABLED = true;
+/** SWR（先给旧数据、后台静默刷新）：只有调用方显式传 options.swr=true 的接口才生效 */
+export const NET_SWR_ENABLED = true;
 
 /**
  * 官方图源 key 兜底表。

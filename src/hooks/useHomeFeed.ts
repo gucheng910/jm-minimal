@@ -69,17 +69,23 @@ export function useHomeFeed(opts: HomeFeedOptions = {}): HomeFeedApi {
   itemsRef.current = items;
   const optsRef = useRef(opts);
   optsRef.current = opts;
+  // 请求代次守卫（2026-12-12 审查：HomeFeed 原全文件无 reqId，弱网切分段时慢回包会覆盖当前分段）
+  const reqIdRef = useRef(0);
 
-  const run = useCallback(async <T,>(fn: () => Promise<T>): Promise<T | null> => {
+  const run = useCallback(async <T,>(fn: () => Promise<T>, reqId: number): Promise<T | null> => {
     setBusy(true);
     setError("");
     try {
-      return await fn();
+      const r = await fn();
+      if (reqIdRef.current !== reqId) return null; // 过期回包作废，不落盘不熄忙碌（所有权在最新请求）
+      return r;
     } catch (err) {
+      if (reqIdRef.current !== reqId) return null;
       setError(String(err));
       return null;
     } finally {
-      setBusy(false);
+      // 只有当前代次才熄忙碌态：别的请求在飞时不能提前熄
+      if (reqIdRef.current === reqId) setBusy(false);
     }
   }, []);
 
@@ -89,27 +95,31 @@ export function useHomeFeed(opts: HomeFeedOptions = {}): HomeFeedApi {
     setKind(nextKind);
     setPage(p);
     setHasMore(more);
-    prefetchCovers(list); // 首屏前 6 张封面预取（不阻塞渲染）
+    prefetchCovers(list); // 首屏封面预取（张数由 core/net/profile 按网络档位决定：Wi-Fi 8 / 流量 7，不阻塞渲染）
     optsRef.current.onListShown?.();
   }, []);
 
   const loadLatest = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     const prev = itemsRef.current;
     setItems([]); // 刷新/切换分段：先出骨架（即时反馈），拿到数据再填充
-    const list = await run(() => client.getLatest());
+    const list = await run(() => client.getLatest(), reqId);
+    if (reqIdRef.current !== reqId) return; // 已被更新的请求接管
     if (list) { show(list, "latest", list.length >= PAGE_SIZE, 1); return; }
+    // 失败：旧列表必须放回去，否则弱网下一次刷新就把整页刷成空
     if (prev.length > 0) {
-      // 保住旧列表：run() 记下的错误要撤掉，否则列表上方会顶出一条"网络连接失败"（内容明明在）
       setItems(prev);
-      setError("");
+      setError(""); // run() 记下的错误要撤掉，否则列表上方会顶出一条"网络连接失败"（内容明明在）
       optsRef.current.onStaleFail?.("刷新失败，已保留当前内容");
     }
   }, [run, show]);
 
   const loadRandom = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     const prev = itemsRef.current;
     setItems([]);
-    const list = await run(() => client.getRandomRecommend());
+    const list = await run(() => client.getRandomRecommend(), reqId);
+    if (reqIdRef.current !== reqId) return;
     if (list) {
       show(list, "latest", false, 1);
       return;
@@ -128,8 +138,10 @@ export function useHomeFeed(opts: HomeFeedOptions = {}): HomeFeedApi {
   const loadMore = useCallback(() => {
     if (kind !== "latest" || busy || !hasMore) return;
     const p = page + 1;
+    const reqId = ++reqIdRef.current;
     void (async () => {
-      const list = await run(() => client.request<AlbumSummary[]>("/latest", { page: p }));
+      const list = await run(() => client.request<AlbumSummary[]>("/latest", { page: p }), reqId);
+      if (reqIdRef.current !== reqId) return;
       if (list) { show([...itemsRef.current, ...list], "latest", list.length >= PAGE_SIZE, p); return; }
       // 底部分页失败：列表还在，只提示一句，别把整页顶成错误态
       if (itemsRef.current.length > 0) {

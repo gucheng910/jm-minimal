@@ -3,6 +3,8 @@
 // 为什么单独一个文件：这两个函数各自都踩过真机 bug，而它们留在 1700 行的 Reader.tsx
 // 里时没法被单测覆盖（Reader 是 0 测试）。这里只留取值/区间判定，不碰 DOM。
 
+import { netPolicy } from "./net/profile";
+
 /**
  * 一页的「高 ÷ 宽 × 100」（即 `--jm-ar` 的单位，%）。
  *
@@ -72,4 +74,87 @@ export function chapterEstimate(current: number, samples: readonly number[]): nu
   const sorted = [...tail].sort((a, b) => a - b);
   const med = sorted[1];
   return tail.every((n) => Math.abs(n - med) <= med * 0.35) ? med : current;
+}
+
+/** 滚动方向：-1 上 / 0 停稳 / 1 下 */
+export type ScrollDir = -1 | 0 | 1;
+
+export interface WindowCounts {
+  /** 当前页**之后**（页码更大、屏幕下方）保留几页 */
+  ahead: number;
+  /** 当前页**之前**（页码更小、屏幕上方）保留几页 */
+  behind: number;
+}
+
+/**
+ * 连续模式渲染窗口的前后名额，**按滚动方向分配**（总名额固定，内存不涨）。
+ *
+ * 旧实现固定 ahead=6 / behind=3：往下翻有 6 页余量，往上翻只有 3 页。可读者往上翻时
+ * 「下一屏」在**上**侧 —— 3 页的余量一快就到底，窗口前沿被占位盒追上（画面变成空盒子），
+ * 这正是「翻到后面以后往上翻，前面的内容加载不出来」的一半来源。
+ * 现在往哪边翻就把余量给哪边，停稳时回到左右均衡。
+ *
+ * 名额最后再按网络策略缩放（core/net/profile 的 readerWindowScale）：默认 1.0 时就是上面的
+ * 取值、逐字都不变；2G 0.75 / 省流 0.8 之类弱网才少挂几页（见 scaleWindowCounts）。
+ */
+export function windowCounts(dir: ScrollDir, low: boolean): WindowCounts {
+  return scaleWindowCounts(baseWindowCounts(dir, low), netPolicy().readerWindowScale);
+}
+
+/** 改造前的取值：默认策略（readerWindowScale = 1.0）时输出的就是它，逐字不变 */
+function baseWindowCounts(dir: ScrollDir, low: boolean): WindowCounts {
+  if (low) {
+    if (dir > 0) return { ahead: 2, behind: 1 };
+    if (dir < 0) return { ahead: 1, behind: 2 };
+    return { ahead: 2, behind: 2 };
+  }
+  if (dir > 0) return { ahead: 6, behind: 3 };
+  if (dir < 0) return { ahead: 3, behind: 6 };
+  return { ahead: 5, behind: 4 };
+}
+
+/**
+ * 按网络策略缩放名额（弱网/省流少挂几页 → 少发几个请求）：
+ *   · scale >= 1 或非法值（0/负数/NaN）→ **原样返回**，默认 1.0 时与改造前逐字一致；
+ *   · scale < 1 → 向下取整，但两侧各保底 1 页 —— 窗口余量合计不少于 2 页，
+ *     否则快翻时一定看见空盒子（宁可多挂一页也不要整屏黑）。
+ */
+function scaleWindowCounts(base: WindowCounts, scale: number): WindowCounts {
+  if (!(scale > 0) || scale >= 1) return base;
+  return {
+    ahead: Math.max(1, Math.floor(base.ahead * scale)),
+    behind: Math.max(1, Math.floor(base.behind * scale))
+  };
+}
+
+/**
+ * 预取顺序（页码数组）：**行进方向先、由近到远**，再补反方向。
+ *
+ * 为什么要有方向：窗口里的页在快滑时会被 <img> 的懒加载卡住（浏览器只提前取约 1~2 屏），
+ * 而预取是主动发请求。旧实现固定 [current-1, current+1..current+6] —— 往下翻有 6 页主动
+ * 预取、往上翻只有 1 页，快滑回翻时上方的图根本还没开始取。
+ *
+ * `total` 传本话**页数**（页码按 1..total 连续编号）；越界页码直接丢弃。
+ */
+export function prefetchOrder(
+  current: number,
+  total: number,
+  dir: ScrollDir,
+  ahead: number,
+  behind: number
+): number[] {
+  const n = Math.max(0, Math.floor(total));
+  const c = Math.floor(current);
+  const fwd: number[] = [];
+  const back: number[] = [];
+  for (let k = 1; k <= Math.max(0, Math.floor(ahead)); k += 1) {
+    const p = c + k;
+    if (p >= 1 && p <= n) fwd.push(p);
+  }
+  for (let k = 1; k <= Math.max(0, Math.floor(behind)); k += 1) {
+    const p = c - k;
+    if (p >= 1 && p <= n) back.push(p);
+  }
+  // 停稳（dir=0）时仍以前向为主：阅读的主方向是往下
+  return dir < 0 ? [...back, ...fwd] : [...fwd, ...back];
 }

@@ -1,14 +1,31 @@
 import { AUTO_SELECT_TTL_MS, FALLBACK_JM3_SERVER, HOST_KEY_SECRET, HOST_URLS, UI_KEYS } from "./constants";
 import { aesEcbDecrypt, md5Hex } from "./crypto";
-import { fetchWithTimeout } from "./fetchTimeout";
+import { fetchTextWithTimeout, fetchWithTimeout } from "./fetchTimeout";
 import type { HostConfig } from "./types";
 
 const HOST_TTL_MS = 12 * 60 * 60 * 1000; // 线路表 12 小时本地缓存
 
+/**
+ * 线路表结构校验（2026-12-12 全量审查补）：原来 `as HostConfig` 直接强转，
+ * 镜像返回「能解密但结构变了」的 JSON（或 LS 缓存被旧版本/损坏写坏）会一路放行，
+ * 然后在 api.ts 的 `.map/.filter` 上抛 TypeError——坏缓存被写进 LS 后 12h 内
+ * 冷启动反复命中同一崩溃。校验不合格直接当没拿到，走下一条镜像/内置快照。
+ */
+export function isValidHostConfig(v: unknown): v is HostConfig {
+  if (!v || typeof v !== "object") return false;
+  const lines = (v as HostConfig).jm3_Server;
+  if (!Array.isArray(lines) || lines.length === 0) return false;
+  return lines.every(
+    (e) => Array.isArray(e) && e.length >= 2 && typeof e[0] === "string" && e[0].length > 0 && typeof e[1] === "string"
+  );
+}
+
 function parseHostText(text: string): HostConfig {
   const keyHex = md5Hex(HOST_KEY_SECRET);
   const plain = aesEcbDecrypt(text.replace(/^\uFEFF/, "").trim(), keyHex);
-  return JSON.parse(plain) as HostConfig;
+  const parsed: unknown = JSON.parse(plain);
+  if (!isValidHostConfig(parsed)) throw new Error("host config schema invalid");
+  return parsed;
 }
 
 function readHostCache(): { ts: number; cfg: HostConfig } | null {
@@ -16,7 +33,7 @@ function readHostCache(): { ts: number; cfg: HostConfig } | null {
     const raw = localStorage.getItem(UI_KEYS.hostConfigCache);
     if (!raw) return null;
     const obj = JSON.parse(raw) as { ts: number; cfg: HostConfig };
-    if (!obj || !obj.cfg || !obj.cfg.jm3_Server) return null;
+    if (!obj || !isValidHostConfig(obj.cfg)) return null;
     return obj;
   } catch {
     return null;
@@ -42,9 +59,9 @@ export async function loadHostConfig(): Promise<HostConfig> {
     for (const url of HOST_URLS) {
       void (async () => {
         try {
-          const resp = await fetchWithTimeout(url, { cache: "no-store" }, 6000);
+          const resp = await fetchTextWithTimeout(url, { cache: "no-store" }, 6000);
           if (!resp.ok) throw new Error("http " + resp.status);
-          const parsed = parseHostText(await resp.text());
+          const parsed = parseHostText(resp.text);
           if (settled) return;
           settled = true;
           writeHostCache(parsed);
@@ -69,9 +86,12 @@ export async function loadHostConfig(): Promise<HostConfig> {
 }
 
 export function chooseLine(host: HostConfig, excludeName = "線路5"): string {
-  const lines = host.jm3_Server.filter(([, name]) => name !== excludeName);
+  const all = Array.isArray(host.jm3_Server) ? host.jm3_Server : [];
+  const lines = all.filter(([, name]) => name !== excludeName);
   const pick = lines[Math.floor(Math.random() * lines.length)];
-  return pick ? pick[0] : host.jm3_Server[0][0];
+  if (pick) return pick[0];
+  const first = all[0];
+  return first ? first[0] : "";
 }
 
 /**
@@ -123,9 +143,9 @@ export async function fetchNetworkFingerprint(hostOrBase: string): Promise<strin
   const host = String(hostOrBase || "").replace(/^https?:\/\//, "").split("/")[0];
   if (!host) return "";
   try {
-    const resp = await fetchWithTimeout("https://" + host + "/cdn-cgi/trace", { cache: "no-store", credentials: "omit" }, 2500);
+    const resp = await fetchTextWithTimeout("https://" + host + "/cdn-cgi/trace", { cache: "no-store", credentials: "omit" }, 2500);
     if (!resp.ok) return "";
-    const m = (await resp.text()).match(/^ip=([0-9a-fA-F:.]+)$/m);
+    const m = resp.text.match(/^ip=([0-9a-fA-F:.]+)$/m);
     return m ? md5Hex(m[1]) : "";
   } catch { return ""; }
 }

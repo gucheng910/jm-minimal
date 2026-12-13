@@ -9,6 +9,8 @@ export const API_PATHS = {
   login: "login",
   logout: "logout",
   register: "register",
+  registerConfirm: "confirm",
+  forgot: "forgot",
   tasks: "tasks",
   coin: "coin",
   daily: "daily",

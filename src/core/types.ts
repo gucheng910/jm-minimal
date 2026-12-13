@@ -128,6 +128,18 @@ export interface RegisterPayload {
   gender: string;
 }
 
+/**
+ * 官方「注册邮箱验证码」接口（POST confirm）的两种入参：
+ *   · 验证：{ username, numcode } —— numcode 是邮件里的验证码（官方输入框 maxLength 10）；
+ *   · 重发：{ username, password } —— 官方前端「重新發送驗證碼」表单就是这两项。
+ * 响应与 RegisterResult 同构（读 status / msg）。
+ */
+export interface RegisterConfirmPayload {
+  username: string;
+  numcode?: string;
+  password?: string;
+}
+
 // ---- M2 内容流类型（探测自官方只读接口） ----
 export interface AlbumSummary {
   id: number | string;
@@ -216,9 +228,12 @@ export interface LatestResult {
 // ---- 鉴权/模块接口（登录账号只读探测后沉淀；不含任何账号数据） ----
 export interface FavoritePayload {
   list: AlbumSummary[];
-  folder_list: unknown[];
-  total: number | string;
-  count: number | string;
+  /** 用户收藏夹（结构见 core/favoritesPage 的 parseFavoriteFolders） */
+  folder_list?: unknown[];
+  /** 当前收藏夹的总条数（分页用；缺失时按“本页是否满页”判断） */
+  total?: number | string;
+  /** 本页条数（官方每页 20） */
+  count?: number | string;
 }
 
 export interface WatchHistoryPayload {

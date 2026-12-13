@@ -105,15 +105,15 @@ export default function TagBlockSetting({ onBusyChange }: Props) {
   async function confirm() {
     if (!state) return;
     if (isLevelLocked) {
-      pushToast("等级 " + state.level + " 開放使用", "err");
+      pushToast("等级 " + state.level + " 才可使用", "err");
       return;
     }
     if (isCooling) {
-      pushToast("尚未到可再次屏蔽标签的時間", "err");
+      pushToast("尚未到可再次屏蔽标签的时间", "err");
       return;
     }
     if (!dirty) {
-      pushToast("请至少修改一個過濾标签", "err");
+      pushToast("请至少修改一个过滤标签", "err");
       return;
     }
     const tags = Object.entries(pending)
@@ -191,7 +191,7 @@ export default function TagBlockSetting({ onBusyChange }: Props) {
         <div className="tag-block-locked">
           <div className="tag-block-locked-mask" aria-hidden="true" />
           <div className="tag-block-locked-msg">
-            等级 {state.level} 開放使用
+            等级 {state.level} 才可使用
           </div>
         </div>
       )}
@@ -245,7 +245,7 @@ export default function TagBlockSetting({ onBusyChange }: Props) {
         )}
         {isCooling && state.next_editable_at && (
           <p className="muted">
-            下次可再次屏蔽标签時間：{fmtServerTime(state.next_editable_at)}
+            下次可再次屏蔽标签时间：{fmtServerTime(state.next_editable_at)}
             （剩 {fmtCountdown(parseServerTime(state.next_editable_at).getTime(), Date.now())}）
           </p>
         )}

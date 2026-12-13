@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RATIO_MAX, RATIO_MIN, chapterEstimate, pageWindow, ratioPct } from "./readerWindow";
+import { RATIO_MAX, RATIO_MIN, chapterEstimate, pageWindow, prefetchOrder, ratioPct, windowCounts } from "./readerWindow";
 
 describe("ratioPct：每页占位比例（--jm-ar）", () => {
   it("普通页：1200×1800 → 150", () => {
@@ -83,5 +83,59 @@ describe("chapterEstimate：还没挂过的页用什么比例撑高", () => {
 
   it("没有样本 → 保持原值", () => {
     expect(chapterEstimate(139.5, [])).toBe(139.5);
+  });
+});
+
+describe("windowCounts：窗口名额按滚动方向分配", () => {
+  it("往下翻：前探 6、后留 3（与改造前一致）", () => {
+    expect(windowCounts(1, false)).toEqual({ ahead: 6, behind: 3 });
+  });
+
+  it("往上翻：名额对调（这就是「往上翻加载不出来」的修法）", () => {
+    expect(windowCounts(-1, false)).toEqual({ ahead: 3, behind: 6 });
+  });
+
+  it("停稳：左右均衡，两侧都不小于 3 页", () => {
+    const c = windowCounts(0, false);
+    expect(c.behind).toBeGreaterThanOrEqual(3);
+    expect(c.ahead).toBeGreaterThanOrEqual(3);
+    // 总名额与改造前同量级（10 页左右），内存不涨
+    expect(c.ahead + c.behind + 1).toBeLessThanOrEqual(11);
+  });
+
+  it("低配机：每种方向都比全量小，且窗口里永远包含当前页", () => {
+    for (const dir of [-1, 0, 1] as const) {
+      const low = windowCounts(dir, true);
+      const full = windowCounts(dir, false);
+      expect(low.ahead + low.behind).toBeLessThan(full.ahead + full.behind);
+      const w = pageWindow(10, 40, low.ahead, low.behind);
+      expect(w.from).toBeLessThanOrEqual(10);
+      expect(w.to).toBeGreaterThanOrEqual(10);
+    }
+  });
+});
+
+describe("prefetchOrder：预取顺序跟着行进方向走", () => {
+  it("往下翻：先取后面的页，由近到远，再补前面的", () => {
+    expect(prefetchOrder(10, 40, 1, 3, 2)).toEqual([11, 12, 13, 9, 8]);
+  });
+
+  it("往上翻：先取前面的页（旧实现这里只有 1 页，快滑回翻必然追上）", () => {
+    expect(prefetchOrder(10, 40, -1, 3, 2)).toEqual([9, 8, 11, 12, 13]);
+  });
+
+  it("停稳时仍以前向为主（阅读主方向）", () => {
+    expect(prefetchOrder(10, 40, 0, 2, 2)).toEqual([11, 12, 9, 8]);
+  });
+
+  it("边界页不越界、不返回 0 或负数页码", () => {
+    expect(prefetchOrder(1, 40, 1, 3, 2)).toEqual([2, 3, 4]);
+    expect(prefetchOrder(40, 40, 1, 3, 2)).toEqual([39, 38]);
+    expect(prefetchOrder(1, 40, -1, 3, 2)).toEqual([2, 3, 4]);
+  });
+
+  it("空章节 / 单页章节不返回任何页码", () => {
+    expect(prefetchOrder(1, 0, 1, 3, 2)).toEqual([]);
+    expect(prefetchOrder(1, 1, 1, 3, 2)).toEqual([]);
   });
 });

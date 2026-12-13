@@ -17,6 +17,8 @@ function openDb(): Promise<IDBDatabase> {
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
+    // 别的标签页占着旧版本：原来 Promise 永不 settle，调用方挂死；现在 reject 让调用方自愈（2026-12-12 审查）
+    req.onblocked = () => reject(new Error("indexedDB 被其它标签页占用"));
   });
 }
 
@@ -27,7 +29,9 @@ function promisify<T>(req: IDBRequest<T>): Promise<T> {
   });
 }
 
+const MAX_BG_BYTES = 2 * 1024 * 1024;
 export async function putBgImage(id: string, blob: Blob): Promise<void> {
+  if (blob.size > MAX_BG_BYTES) throw new Error("背景图超过 2MB 限制（" + Math.round(blob.size / 1024) + "KB），请换一张更小的图");
   const db = await openDb();
   try {
     await promisify(db.transaction(STORE, "readwrite").objectStore(STORE).put(blob, id));

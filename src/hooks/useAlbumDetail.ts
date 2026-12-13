@@ -3,8 +3,26 @@
 import { useCallback, useRef, useState } from "react";
 import { client } from "../core/api";
 import { emit } from "../core/bus";
+import { sessionStore } from "../core/storage";
 import { authorNames, parsePaid } from "../core/albumMeta";
-import { PAID_READ_NOTICE, emptyReadVerdict, prefetchReadId, resolveReadTarget } from "../core/readFlow";
+import { NO_CHAPTER_NOTICE, PAID_READ_NOTICE, emptyReadVerdict, isBookWithoutChapters, prefetchReadId, resolveReadTarget } from "../core/readFlow";
+
+/**
+ * 取正文失败时的**诊断快照**（只留最近 10 条，挂在 `window.__jmReadDiag`）。
+ *
+ * 为什么需要：`/comic_read` 回 200 但 `images` 为空有好几种成因 ——
+ * 书级 id 被当成话级、未登录 / 等级不足、已下架、付费未购却没带 price、
+ * 图源抽风。界面上它们长得一模一样（同一句 toast），光看截图定不了级。
+ * 这里把判定依据留下来：用户复制一行就能说清是哪一类。
+ */
+function noteReadDiag(entry: Record<string, unknown>): void {
+  try {
+    const w = window as unknown as { __jmReadDiag?: Array<Record<string, unknown>> };
+    const list = Array.isArray(w.__jmReadDiag) ? w.__jmReadDiag : [];
+    list.push({ at: new Date().toISOString(), ...entry });
+    w.__jmReadDiag = list.slice(-10);
+  } catch { /* 诊断不得影响主流程 */ }
+}
 import { bookIdOf, isSeriesWork, mergeBookMeta } from "../core/series";
 import { chapterLabel } from "../core/offlineMeta";
 import { loadHistory, saveHistory } from "../core/history";
@@ -75,6 +93,8 @@ export interface AlbumDetailApi {
   commentsHasMore: boolean;
   /** 正在加载下一页 */
   commentsLoadingMore: boolean;
+  /** 评论首屏失败原因（空串 = 正常）。与 error 分开：详情正常时也可能只有评论挂了。 */
+  commentsError: string;
   commentText: string;
   busy: boolean;
   error: string;
@@ -94,6 +114,8 @@ export interface AlbumDetailApi {
   leave: () => void;
   toggleFavorite: () => Promise<void>;
   buy: () => Promise<void>;
+  /** 购买请求在途（按钮据此禁用；与 busy 分开，避免购买把详情加载的忙碌态提前熄掉） */
+  buying: boolean;
   switchChapter: (id: number | string) => Promise<void>;
   /** 阅读器内换话后同步"当前话"：只改本地快照，不打网络（见实现处说明） */
   setCurrentChapter: (id: number | string, name?: string) => void;
@@ -110,7 +132,15 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
   const [comments, setComments] = useState<ForumPayload | null>(null);
   const [commentText, setCommentText] = useState("");
   const [busy, setBusy] = useState(false);
+  /** 购买在途（与 busy 分开：购买不能把详情加载的忙碌态提前熄掉） */
+  const [buying, setBuying] = useState(false);
+  const buyingRef = useRef(false);
   const [error, setError] = useState("");
+  /**
+   * 评论首屏失败（与详情 error 分开）。混用一个字段会让"详情正常、只是评论挂了"
+   * 显示成整页错误；而两者现在各自都有可重试入口。
+   */
+  const [commentsError, setCommentsError] = useState("");
   const [read, setRead] = useState<ReadPayload | null>(null);
   /** 评论已加载到第几页（1 起）；换专辑 / 切话时重置 */
   const [commentsPage, setCommentsPage] = useState(1);
@@ -154,6 +184,15 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
     setDetailState(next);
     optsRef.current.onDetailChanged?.(next);
   }, []);
+
+  /**
+   * applyDetail 的最新引用。buy 的 useCallback 依赖是 []（里面全是 ref 与稳定函数），
+   * 而它在 await 之后才调用 applyDetail —— 直接引用会让"依赖数组该不该写 applyDetail"
+   * 变成两派意见（写它被判多余、不写又被判缺失）。走 ref 与文件里 detailRef/weekRef
+   * 同一套写法：既不会读到旧闭包，也不需要把它算进依赖。
+   */
+  const applyDetailRef = useRef(applyDetail);
+  applyDetailRef.current = applyDetail;
 
   const run = useCallback(async <T,>(fn: () => Promise<T>): Promise<T | null> => {
     setBusy(true);
@@ -209,8 +248,29 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
    * 落到某一话（书级详情会改快照的 id），那时既不能把 id 改回书、也不能丢掉书级作者/简介。
    */
   const fetchDetail = useCallback(async (id: number | string, reqId: number): Promise<void> => {
-    const d = await client.getAlbum(id).catch(() => null);
-    if (reqIdRef.current !== reqId || !d) return;
+    let d: AlbumDetail | null = null;
+    let failed = "";
+    try {
+      d = await client.getAlbum(id);
+    } catch (err) {
+      failed = String(err);
+    }
+    if (reqIdRef.current !== reqId) return;
+    if (!d) {
+      /**
+       * ⚠️ 原来这里是 `.catch(() => null)` 之后直接 return —— 详情请求失败**完全静默**：
+       * 页面只剩列表页那份乐观快照（没有简介 / 标签 / 目录 / 页数），渲染出来是
+       * "全一话 · - 页"，用户以为这本书本来就这么点内容。现在把失败显式告诉用户。
+       */
+      // 业务型失败（如"这本书尚未发布或已下架"，见 core/api 的 getAlbum）原样说清；
+      // 只有网络型失败才引导去检查网络 —— 两者原来共用一句"请检查网络"，会把人带偏。
+      const why = failed.replace(/^Error: /, "").trim();
+      setError(why || "详情加载失败");
+      const netLike = /\[network\]|\[timeout\]|fetch failed|Failed to fetch|network/i.test(why);
+      pushToast(netLike || !why ? "详情加载失败，请检查网络后返回重试" : why, "err");
+      return;
+    }
+    setError("");
     /**
      * 详情回包里没有封面直链（只有列表摘要才有），但 `applyDetail(d)` 会**整体替换**掉乐观快照，
      * 于是快照里那份可用的 `image` 就被丢了 —— 之后封面地址只能靠 `img_host` 拼，
@@ -236,11 +296,18 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
     const detailTask = fetchDetail(id, reqId);
     detailTaskRef.current = { id: String(id), promise: detailTask };
     const [c] = await Promise.allSettled([
-      client.getAlbumComments(id, 1).catch(() => null),
+      // 不加 .catch：让 allSettled 能区分「请求失败」与「评论为空」。
+      // 原来 catch 成 null 之后两者同形，失败的表现是评论区永远停在「加载中…」。
+      client.getAlbumComments(id, 1),
       detailTask
     ]);
     if (reqIdRef.current !== reqId) return; // 已离开/已切章
-    if (c.status === "fulfilled" && c.value) applyFirstPage(c.value);
+    if (c.status === "fulfilled") {
+      setCommentsError("");
+      if (c.value) applyFirstPage(c.value);
+    } else {
+      setCommentsError("评论加载失败");
+    }
   }, [fetchDetail, applyFirstPage]);
 
   const leave = useCallback(() => {
@@ -258,11 +325,31 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
   const toggleFavorite = useCallback(async () => {
     const cur = detailRef.current;
     if (!cur) return;
+    const startId = String(cur.id);
     const r = await run(() => client.toggleFavorite(cur.id));
-    if (!r) { pushToast("收藏操作失败，请重试", "err"); return; }
+    // 401 与会话失效走两条不同的提示：让用户知道「该去重新登录」而不是「再点一次」
+    if (!r) {
+      pushToast(sessionStore.authStale ? "登录已过期：请到设置页重新登录后再收藏" : "收藏操作失败，请重试", "err");
+      return;
+    }
     if (r.status !== "ok") { pushToast(String(r.msg || "收藏操作失败，请重试"), "err"); return; }
+    /**
+     * ⚠️ 收藏成功必须让 /album 的 30s 只读缓存失效：
+     * 否则重新进详情（或书级补全）会命中收藏**之前**的快照，红心回弹 ——
+     * 用户的观感就是「收藏只在本机生效、根本没存上」。
+     */
+    client.invalidateAlbumCache();
+    /**
+     * ⚠️ 代次校验 + 只改 is_favorite 一个字段。
+     * 原实现用**开工前**的 `cur` 整体覆盖详情：慢网回包前用户已经换了另一本
+     * （简介区的相关作品 / 阅读器里换话回写 chapter），回包落地会把详情整体退回旧书，
+     * 连 onDetailChanged 派发给导航栈的快照也一起改回去，返回时错位。
+     * 同文件的 buy / loadMoreComments / submitComment 都做了同类校验，只有这条漏了。
+     */
+    const now = detailRef.current;
+    if (!now || String(now.id) !== startId) return;
     const removed = r.type === "remove";
-    applyDetail({ ...cur, is_favorite: !removed });
+    applyDetail({ ...now, is_favorite: !removed });
     pushToast(removed ? "已取消收藏" : "已加入官方收藏", "ok");
   }, [run, applyDetail]);
 
@@ -281,13 +368,26 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
   const buy = useCallback(async () => {
     const cur = detailRef.current;
     if (!cur) return;
+    // 防重入：按钮 disabled={busy} 但 buy 原先不置 busy → 双击 = 两次 POST
+    //（服务端幂等未知，重复扣费风险敞口）。
+    // ⚠️ 用**独立的**购买锁，不能借 reqIdRef：那是详情加载的代次，
+    //    bump 它会把正在进行的详情请求作废（点购买导致详情空白）。
+    if (buyingRef.current) return;
+    buyingRef.current = true;
+    setBuying(true);
+    const startId = String(cur.id);
     let result: unknown = null;
     try {
       result = await client.purchaseAlbum(cur.id);
     } catch (err) {
       pushToast("购买失败：" + String(err).replace(/^Error: /, "").slice(0, 120), "err");
       return;
+    } finally {
+      buyingRef.current = false;
+      setBuying(false);
     }
+    // 期间切到别的话/别本书：旧回包作废，不改详情
+    if (String(detailRef.current?.id) !== startId) return;
     // 官方只认 status；msg 原样作为提示文案透传（兼容不同时期的响应形态）
     const r = (typeof result === "string" ? { msg: result } : result) as { status?: unknown; msg?: string } | null;
     const rawMsg = String((r && r.msg) || "");
@@ -298,35 +398,57 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
       return;
     }
     // 成功：强制重取详情（refreshAlbum 会先失效 /album 的 30s 内存缓存）。
-    // 不能直接用 getAlbumFull —— 它会命中购买**之前**那份快照，purchased 还是未购形态，
-    // UI 于是永远切不到"已解锁"（这正是"付款后按钮不变、重进依旧"的直接原因）。
-    const fresh = await client.refreshAlbum(cur.id);
-    if (fresh) applyDetail(fresh);
+    /**
+     * ⚠️ 重取期间必须继续占着购买锁。上面的 finally 已经把锁放了，而此刻 `purchased`
+     * 还没更新、按钮文案仍是"购买"，disabled={busy||buying} 也就跟着放开 ——
+     * 慢网下用户可以再点一次 = 二次 POST 购买（真金白银）。用 try/finally 保证不会把按钮卡死。
+     */
+    buyingRef.current = true;
+    setBuying(true);
+    let fresh: AlbumDetail | null = null;
+    try {
+      fresh = await client.refreshAlbum(cur.id);
+    } finally {
+      buyingRef.current = false;
+      setBuying(false);
+    }
+    if (String(detailRef.current?.id) !== startId) return;
+    if (fresh) applyDetailRef.current(fresh);
     pushToast(rawMsg || "购买成功，已解锁，可立即阅读", "ok");
     emit("jm:coinChanged");
-  }, [applyDetail]);
+    // applyDetail 是 useCallback(…, [])：身份永久稳定，放进依赖只会让这条回调
+    // 在下次 applyDetail 变化时（永远不会）重建 —— 编译器据此判它"多余依赖"，判得对。
+  }, []);
 
   const switchChapter = useCallback(async (id: number | string) => {
     const cur = detailRef.current;
-    // 从当前 series 列表找到目标章节名做乐观快照，立刻展示
-    const target = cur?.series?.find((s) => String(s.id) === String(id));
-    if (target && cur) {
+    if (!cur) return;
+    const target = cur.series?.find((s) => String(s.id) === String(id));
+    const prevSnap = cur;
+    if (target) {
       applyDetail({ ...cur, id, name: target.name || cur.name } as unknown as AlbumDetail);
     }
     setError("");
     const reqId = ++reqIdRef.current;
-    // 走 run()：切话期间 busy=true —— 详情页的「选择话数」会显示转圈并不可操作
-    // （弱网下原来的切话没有任何反馈，看起来像"点了没反应"）
-    await run(async () => {
+    const ok = await run(async () => {
       const detailTask = fetchDetail(id, reqId);
       detailTaskRef.current = { id: String(id), promise: detailTask };
       const [c] = await Promise.allSettled([
-        client.getAlbumComments(id, 1).catch(() => null),
+        client.getAlbumComments(id, 1),
         detailTask
       ]);
-      if (reqIdRef.current !== reqId) return; // 离开详情后忽略过期回包
-      if (c.status === "fulfilled" && c.value) applyFirstPage(c.value);
+      if (reqIdRef.current !== reqId) return false;
+      if (c.status === "fulfilled") {
+        setCommentsError("");
+        if (c.value) applyFirstPage(c.value);
+      } else {
+        setCommentsError("评论加载失败");
+      }
+      return true;
     });
+    if (ok === null || ok === false) {
+      if (reqIdRef.current === reqId) applyDetail(prevSnap);
+    }
   }, [applyDetail, fetchDetail, run, applyFirstPage]);
 
   /**
@@ -346,8 +468,13 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
   }, [applyDetail]);
 
   const loadComments = useCallback(async (aid: number | string) => {
+    // 2026-12-13 审计：重试/发表成功后的重拉是异步的，回包可能晚于「切到另一部作品」。
+    // 不校验就会把 A 的评论和 total 挂到 B 的详情页上（之后「加载更多」还会往 A 的列表里追加）。
+    const startId = String(aid);
     const data = await run(() => client.getAlbumComments(aid, 1));
-    if (data) applyFirstPage(data);
+    if (String(detailRef.current?.id ?? "") !== startId) return;
+    // 重试入口：成功清错、失败标错（run 已经把原始错误写进 error，这里只要一个三态标志）
+    if (data) { setCommentsError(""); applyFirstPage(data); } else { setCommentsError("评论加载失败"); }
   }, [run, applyFirstPage]);
 
   /**
@@ -360,6 +487,8 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
     const cur = detailRef.current;
     const loaded = commentsRef.current;
     if (!cur || !loaded || commentsLoadingMore) return;
+    // 切章后旧评论不能被追加进新章（2026-12-12 审查）：开始时记下 id，回来再验
+    const startId = cur.id;
     const total = Number(loaded.total || 0);
     if (total > 0 && loaded.list.length >= total) return; // 已经到底
     const nextPage = commentsPage + 1;
@@ -367,6 +496,7 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
     try {
       const next = await client.getAlbumComments(cur.id, nextPage);
       if (!next) return;
+      if (String(detailRef.current?.id) !== String(startId)) return; // 期间切章：旧页作废
       const before = commentsRef.current?.list.length ?? 0;
       const merged = mergeCommentPage(commentsRef.current, next);
       setComments(merged);
@@ -387,11 +517,14 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
   const submitComment = useCallback(async () => {
     const cur = detailRef.current;
     if (!cur || !commentText.trim()) return;
-    const result = await run(() => client.sendComment(cur.id, commentText.trim()));
+    const startId = cur.id;
+    const text = commentText.trim();
+    const result = await run(() => client.sendComment(cur.id, text));
+    if (String(detailRef.current?.id) !== String(startId)) return; // 期间切章：不清空新章草稿、不覆盖新章评论
     if (result) {
       setCommentText("");
-      pushToast("评论已发送（官方返回）", "ok");
-      await loadComments(cur.id);
+    pushToast("评论已发表", "ok");
+      await loadComments(startId);
     } else {
       pushToast("评论发送失败，请重试", "err");
     }
@@ -510,8 +643,34 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
         }
         if (!payload && attempt === 0) await new Promise((res) => window.setTimeout(res, READ_RETRY_DELAY_MS));
       }
-      if (payload) { setRead(payload); return; }
+      if (payload) {
+        /**
+         * 2026-12-13 审计：慢网下这趟 /comic_read（含 waitDetail + 一次重试）可能跨过
+         * 「退回列表 → 打开另一部」：不校验的话阅读器会把 A 的页列表渲染成 B 的正文
+         *（页码/进度/缓存按钮全对不上）。bail() 有同一道校验，成功路径原来漏了。
+         */
+        if (String(detailRef.current?.id ?? "") !== String(albumId)) return;
+        setRead(payload);
+        return;
+      }
       if (lastError) { bail("阅读数据加载失败：" + lastError.replace(/^Error: /, "").slice(0, 80)); return; }
+      /**
+       * 走到这里 = 服务端 200 且 images 为空（不是网络错）。先把判定依据留档，
+       * 再按"能不能靠重试救"分流：
+       *   · 书级 + 目录为空 → 重试无意义，直接说清楚（换线路或官方 App）
+       *   · 其余 → 沿用 emptyReadVerdict（付费未购 / 正文没取到，可重试）
+       */
+      noteReadDiag({
+        id: String(albumId),
+        detailId: String(same?.id ?? ""),
+        name: String(same?.name ?? ""),
+        seriesId: String(same?.series_id ?? ""),
+        seriesCount: Array.isArray(same?.series) ? same!.series!.length : -1,
+        price: same?.price ?? null,
+        purchased: same?.purchased ?? null,
+        lastError
+      });
+      if (isBookWithoutChapters(same)) { bail(NO_CHAPTER_NOTICE); return; }
       bail(emptyReadVerdict(same).message);
     })();
     return true;
@@ -519,10 +678,10 @@ export function useAlbumDetail(opts: AlbumDetailOptions = {}): AlbumDetailApi {
 
   return {
     detail, read, comments, commentsTotal, commentsHasMore, commentsLoadingMore,
-    commentText, busy, error,
+    commentText, busy, error, commentsError,
     setCommentText, setRead, setComments,
     begin, load, set: applyDetail, leave,
-    toggleFavorite, buy, switchChapter, submitComment, startRead,
+    toggleFavorite, buy, buying, switchChapter, submitComment, startRead,
     setCurrentChapter,
     loadComments, loadMoreComments
   };

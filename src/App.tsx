@@ -35,11 +35,13 @@ import TosModal from "./ui/TosModal";
 import { REPO_URL, TOS_ACCEPTED_KEY } from "./core/tos";
 import { APP_VERSION, BUILD_VARIANT, FALLBACK_SHUNT_KEYS, LOCAL_VERSION, UI_KEYS } from "./core/constants";
 import { initialDark } from "./core/theme";
+import { isTokenExpired } from "./core/jwt";
 import { applyAppearance, loadAppearance } from "./core/appearance";
 import { openExternal } from "./core/openExternal";
 import LibPage from "./ui/LibPage";
 import TagBlockSetting from "./ui/TagBlockSetting";
 import DnsGuide from "./ui/DnsGuide";
+import NetDiagPanel from "./ui/NetDiagPanel";
 // 自定义 UI 编辑器同理懒加载：它拖着画布拖拽/落点计算那条最重的非首屏代码链，
 // 不该让每个只想看漫画的用户在启动时先把编辑器的 JS 解析完
 const CustomUiPage = lazy(() => import("./ui/CustomUiPage"));
@@ -60,7 +62,8 @@ interface DemoState {
  * 是**字符类**（匹配 n/e/t/w/o/r/k 任一个字母），于是 `api error code=401` 被判成"网络错误"，
  * 登录失败全被显示成「网络连接失败 · 请配 DNS」—— 让人白去折腾 DNS。
  */
-import { friendlyError } from "./core/errorText";
+import { friendlyError, loginFailureHint } from "./core/errorText";
+import { clearRegPending, loadRegPending, resendLeftOf, saveRegPending } from "./core/regPending";
 
 function fmt(v: unknown): string { return v === null || v === undefined || v === "" ? "-" : String(v); }
 
@@ -91,14 +94,51 @@ export default function App() {
   const [member, setMember] = useState<MemberInfo | null>(() => sessionStore.memberInfo);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [remember, setRemember] = useState(false);
+  /**
+   * 默认勾选「记住登录」。
+   *
+   * 这是会话能否自愈的唯一前提：服务端签发的 jwttoken 会过期，过期后所有鉴权请求 401，
+   * 只有本地记住了账号才能静默重登（core/api 的 doAutoRelogin 第一行就是 `if (!account) return null`）。
+   * 原来默认不勾，绝大多数用户不会去点它 —— 于是「过一段时间收藏/评论/购买全部失效，重新登录才好」，
+   * 而且界面还显示着已登录（token 还在），看起来像登录悄悄断了。
+   * 账号只存在本机 localStorage，只用于续期；公用设备可以取消勾选。
+   */
+  const [remember, setRemember] = useState(true);
+  /**
+   * 会话已被服务端判死（401 且续期不可用）。与 logged 分开：
+   * token 还在时 logged 仍为 true，但所有鉴权请求都会失败 —— 设置页据此改摆登录框。
+   */
+  const [authStale, setAuthStale] = useState(() => sessionStore.authStale);
   /**
    * 注册表单（默认收起，点登录按钮旁的「注册」切换）。
-   * 字段与官方 2.1.6 前端的 signUp 表单逐字对齐：用户名 / 密码 / 重新输入密码 / EMAIL / 性别；
+   * 字段与官方 2.1.15 前端的 signUp 表单逐字对齐：用户名 / 密码 / 重新输入密码 / EMAIL / 性别；
    * adult、terms 是官方前端的本地勾选拦截（未勾选直接报错，不参与请求体）。
+   * 2.1.15 起注册多了第二步：register 只寄验证码，还要在下方「邮箱验证」里提交 confirm 才开通。
    */
   const [regOpen, setRegOpen] = useState(false);
-  const [reg, setReg] = useState({ username: "", password: "", password_confirm: "", email: "", gender: "", adult: false, terms: false });
+  /**
+   * 注册第二步（官方 2.1.15 起）：register 返回 status=ok 只代表「验证码已寄出」，
+   * 必须再 POST confirm 才真正开通；少了这一步，新账号登录会一直提示用户名/密码无效。
+   * "form" = 填资料（与旧版一致），"verify" = 填邮箱验证码；resendLeft 是重发冷却剩余秒数。
+   */
+  const [regStep, setRegStep] = useState<"form" | "verify">("form");
+  const [regCode, setRegCode] = useState("");
+  // 冷却跨重启生效（否则关掉 App 再开就能绕过 60 秒，去撞服务端限流）
+  const [resendLeft, setResendLeft] = useState(() => resendLeftOf(loadRegPending()));
+  /** 登录被服务端拒绝时的补充说明（不是网络问题）；成功或再次提交时清空 */
+  const [loginHint, setLoginHint] = useState("");
+  /** 登录失败的服务端原文：直接贴在登录框里，避免顶部错误卡被滚出屏幕看不见 */
+  const [loginError, setLoginError] = useState("");
+  /** 会话被判死时自动续期失败的原因（如「账号还需要邮箱验证」「记住的密码已失效」） */
+  const [authReason, setAuthReason] = useState("");
+  /** 找回密码表单（收起时显示登录表单） */
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [forgotEmail, setForgotEmail] = useState("");
+  // 注册资料也带出上次未完成的暂存（账号/邮箱），不用用户再背一遍
+  const [reg, setReg] = useState(() => {
+    const pending = loadRegPending();
+    return { username: pending?.username || "", password: "", password_confirm: "", email: pending?.email || "", gender: "", adult: false, terms: false };
+  });
   const [daily, setDaily] = useState<DailyPayload | null>(null);
   const [tab, setTab] = useState("home");
   // 每次冷启动显示 18+ 确认（与自动测源同频）；确认期间后台完成测速与首屏预取
@@ -184,13 +224,37 @@ export default function App() {
     return on("jm:immersive", (v) => setImmersive(Boolean(v)));
   }, []);
 
+  // 全局滚动中标记（capture 含阅读器 overlay 的内嵌滚动）：html[data-scrolling] 期间封面/页图淡入一律失效、
+  // 直接显示——淡入事件与惯性滚动叠加就是发涩的主因之一；停稳 120ms 后自动摘除标记。
   useEffect(() => {
-    return on("jm:goto", (detail) => {
+    let timer = 0;
+    const onScroll = () => {
+      const el = document.documentElement;
+      if (!el.dataset.scrolling) el.dataset.scrolling = "1";
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => { delete el.dataset.scrolling; }, 120);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true, capture: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll, { capture: true });
+      if (timer) window.clearTimeout(timer);
+      delete document.documentElement.dataset.scrolling;
+    };
+  }, []);
+
+  useEffect(() => {
+    let gotoTimer: ReturnType<typeof setTimeout> | null = null;
+    const off = on("jm:goto", (detail) => {
       if (detail === "latest" || detail === "ranking") {
         setTab("categories");
-        setTimeout(() => emit("jm:nav", detail), 150);
+        if (gotoTimer) clearTimeout(gotoTimer);
+        gotoTimer = setTimeout(() => { emit("jm:nav", detail); gotoTimer = null; }, 150);
       }
     });
+    return () => {
+      off();
+      if (gotoTimer) clearTimeout(gotoTimer);
+    };
   }, []);
 
   useEffect(() => { sessionStore.lang = "CN"; }, []);
@@ -254,19 +318,27 @@ export default function App() {
   }, [dark]);
 
   // 顶栏滚动态：> 8px 切换 .scrolled，rAF 节流
+  // ⚠️ 必须 capture：详情页现在是**自带滚动容器的浮层**（.detail-layer），它的滚动不再改变
+  //    window.scrollY；不 capture 的话「在详情页往下滚」顶栏不会出那条分隔线（行为回退）。
   useEffect(() => {
     let ticking = false;
-    const onScroll = () => {
+    const apply = (y: number) => {
       if (ticking) return;
       ticking = true;
       requestAnimationFrame(() => {
-        setScrolled(window.scrollY > 8);
+        setScrolled(y > 8);
         ticking = false;
       });
     };
-    window.addEventListener("scroll", onScroll, { passive: true });
-    onScroll();
-    return () => window.removeEventListener("scroll", onScroll);
+    const onScroll = (e: Event) => {
+      // 事件源是详情浮层时读它自己的 scrollTop，否则读文档的
+      const t = e.target;
+      const fromLayer = t instanceof HTMLElement && t.classList.contains("detail-layer");
+      apply(fromLayer ? t.scrollTop : window.scrollY);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true, capture: true });
+    apply(window.scrollY);
+    return () => window.removeEventListener("scroll", onScroll, true);
   }, []);
 
   // 菜单展开时按需拉取官方赞助方案（匿名可读；登录后带订单）
@@ -416,7 +488,9 @@ export default function App() {
     } else {
       lastBackRef.current = now;
       setBackHint(true);
-      setTimeout(() => setBackHint(false), 2200);
+      // 与上面的判定窗口（2500ms）对齐：原来提示 2200ms 就消失，而判定窗口是 2500ms，
+      // 于是"提示已经没了"的那 0.3 秒里再按一次仍会直接退出 App（用户以为超时了）。
+      setTimeout(() => setBackHint(false), 2500);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
@@ -505,7 +579,9 @@ export default function App() {
 
   async function handleLogin(e: FormEvent) {
     e.preventDefault();
-    if (!username || !password) return;
+    if (!username.trim() || !password) { pushToast("请填写账号和密码", "err"); return; }
+    setLoginHint("");
+    setLoginError("");
     patch({ busy: true, error: "", msg: "" });
     try {
       await ensureInit();
@@ -514,7 +590,11 @@ export default function App() {
       setPassword("");
       patch({ busy: false, msg: "登录成功" });
     } catch (err) {
-      patch({ busy: false, error: String(err) });
+      const raw = String(err);
+      patch({ busy: false, error: raw });
+      // 服务端原文贴在登录框里（顶部错误卡可能已被滚出屏幕），再按状态给下一步
+      setLoginError(friendlyError(raw));
+      setLoginHint(loginFailureHint(raw));
     }
   }
 
@@ -546,17 +626,87 @@ export default function App() {
       const ok = r.status === "ok";
       // 官方只用 msg；服务端还会给 errors[]（逐字段校验文案），msg 缺失时兜底用它
       const fallback = Array.isArray(r.errors) && r.errors.length > 0 ? r.errors.join("；") : "";
-      const text = String(r.msg || fallback || r.errorMsg || (ok ? "注册成功，请返回登录" : "注册失败"));
+      const text = String(r.msg || fallback || r.errorMsg || (ok ? "验证码已发送到邮箱，请查收后填到下框" : "注册失败"));
       pushToast(text, ok ? "ok" : "err");
       patch({ busy: false, msg: text });
       if (ok) {
-        // 官方注册成功后停在原地（只弹提示）；这里顺手把用户名带到登录表单，少打一次字
+        // 官方 2.1.15 起：status=ok 只代表「验证码已寄出」，还要 POST confirm 才开通。
+        // 顺手把用户名带到验证页，少打一次字。
         setUsername(reg.username.trim());
-        setRegOpen(false);
+        setRegCode("");
+        setResendLeft(0);
+        setRegStep("verify");
+        // 暂存账号/邮箱：App 被杀掉再回来，登录页入口还能带出来；不存密码
+        saveRegPending({ username: reg.username.trim(), email: reg.email.trim(), resendUntil: 0 });
       }
     } catch (err) {
       patch({ busy: false, error: String(err) });
       pushToast(String(err).replace(/^Error: /, "").slice(0, 80), "err");
+    }
+  }
+
+  /** 注册第二步：提交邮箱验证码（POST confirm {username,numcode}） */
+  async function handleRegisterConfirm(ev: FormEvent) {
+    ev.preventDefault();
+    if (!reg.username.trim() || !regCode.trim()) { pushToast("请填写账号和验证码", "err"); return; }
+    patch({ busy: true, error: "", msg: "" });
+    try {
+      const r = await authService.confirmRegister(reg.username.trim(), regCode.trim());
+      const ok = r.status === "ok";
+      const text = String(r.msg || r.errorMsg || (ok ? "验证成功，请用刚注册的账号登录" : "验证失败，请核对验证码"));
+      pushToast(text, ok ? "ok" : "err");
+      patch({ busy: false, msg: text });
+      if (ok) {
+        // 开通完成：回到登录表单，用户名已预填，让用户输入刚设的密码
+        clearRegPending();
+        setRegCode("");
+        setRegStep("form");
+        setRegOpen(false);
+        setPassword("");
+      }
+    } catch (err) {
+      patch({ busy: false, error: String(err) });
+      pushToast(friendlyError(String(err)).slice(0, 80), "err");
+    }
+  }
+
+  /** 重发注册验证码（POST confirm {username,password}；官方 60 秒冷却） */
+  async function handleResendCode() {
+    if (!reg.username.trim() || !reg.password) { pushToast("请先填写注册时的账号与密码", "err"); return; }
+    patch({ busy: true, error: "", msg: "" });
+    try {
+      const r = await authService.resendRegisterCode(reg.username.trim(), reg.password);
+      const ok = r.status === "ok";
+      const text = String(r.msg || r.errorMsg || "验证码已重新发送，请查收邮箱（含垃圾箱）");
+      pushToast(text, ok ? "ok" : "err");
+      patch({ busy: false, msg: text });
+      if (ok) {
+        const until = Date.now() + 60_000;
+        saveRegPending({ username: reg.username.trim(), email: reg.email.trim(), resendUntil: until });
+        setResendLeft(60);
+      }
+    } catch (err) {
+      patch({ busy: false, error: String(err) });
+      pushToast(friendlyError(String(err)).slice(0, 80), "err");
+    }
+  }
+
+  /** 找回密码：官方 `POST forgot {email}`，给注册邮箱发重置邮件（不签发 token） */
+  async function handleForgot(ev: FormEvent) {
+    ev.preventDefault();
+    const email = forgotEmail.trim();
+    if (!email) { pushToast("请填写注册邮箱", "err"); return; }
+    patch({ busy: true, error: "", msg: "" });
+    try {
+      const r = await authService.forgotPassword(email);
+      const ok = r.status === "ok";
+      const text = String(r.msg || r.errorMsg || (ok ? "重置密码邮件已发送，请查收邮箱（含垃圾箱）" : "发送失败"));
+      pushToast(text, ok ? "ok" : "err");
+      patch({ busy: false, msg: text });
+      if (ok) { setForgotOpen(false); setPassword(""); }
+    } catch (err) {
+      patch({ busy: false, error: String(err) });
+      pushToast(friendlyError(String(err)).slice(0, 80), "err");
     }
   }
 
@@ -575,10 +725,13 @@ export default function App() {
         setMember(info);
         patch({ busy: false, msg: "会话已刷新" });
       } else {
-        patch({ busy: false, error: "没有保存的账号，请重新登录" });
+        patch({ busy: false, error: "没有可用的保存密码（或未记住账号），请重新登录" });
       }
     } catch (err) {
-      patch({ busy: false, error: String(err) });
+      const raw = String(err);
+      patch({ busy: false, error: raw });
+      setLoginError(friendlyError(raw));
+      setLoginHint(loginFailureHint(raw));
     }
   }
 
@@ -711,8 +864,64 @@ export default function App() {
   let currentHost = "";
   if (state.apiBase) { try { currentHost = new URL(state.apiBase).host; } catch { currentHost = ""; } }
 
-  // 登录态变化（登录/登出/自动续期）→ 同步会员资料
-  useEffect(() => on("jm:authChanged", () => setMember(sessionStore.memberInfo)), []);
+  /**
+   * 会话过期的一次性提示。用 ref 去重：并发的一串 401 只该弹一条，
+   * 重新登录成功（authChanged 且不再是 stale）后重置，下一次过期还能再提醒。
+   */
+  const authWarnedRef = useRef(false);
+
+  // 登录态变化（登录/登出/自动续期）→ 同步会员资料与「会话失效」标记
+  useEffect(() => on("jm:authChanged", () => {
+    setMember(sessionStore.memberInfo);
+    setAuthStale(sessionStore.authStale);
+    if (!sessionStore.authStale) { authWarnedRef.current = false; setAuthReason(""); setLoginError(""); }
+  }), []);
+
+  // 会话被服务端判死：提示一次 + 预填账号（密码不保存），设置页会直接摆出登录框
+  useEffect(() => on("jm:authExpired", (detail) => {
+    setAuthStale(true);
+    // 服务端明确说过原因（未验证 / 被限流 / 封禁 / 记住的密码失效）就显示原因，别只丢一句「已过期」
+    const reason = String(detail?.reason || "");
+    if (reason) {
+      setAuthReason(reason);
+      // 把「下一步该做什么」也带出来：账号待验证 → 指向补验证入口；密码失效 → 指向核对办法
+      const hint = loginFailureHint(reason);
+      if (hint) setLoginHint(hint);
+    }
+    // 预填账号：memberInfo 在 dropInvalidSession 时已被清掉，得从「记住的账号」里取
+    const name = String(sessionStore.account?.username || sessionStore.memberInfo?.username || "");
+    if (name) setUsername((u) => u || name);
+    if (!authWarnedRef.current) {
+      authWarnedRef.current = true;
+      pushToast(reason ? "登录已失效：" + reason : "登录已过期，请到「设置 → 官方账号登录」重新登录", "err");
+    }
+  }), []);
+
+  // 注册验证码重发冷却（官方前端同样是 60 秒）：归零后按钮自动恢复
+  useEffect(() => {
+    if (resendLeft <= 0) return;
+    const t = setTimeout(() => setResendLeft((n) => n - 1), 1000);
+    return () => clearTimeout(t);
+  }, [resendLeft]);
+
+  /**
+   * 主动检查会话是否已自然过期（本地 JWT exp 判定，见 core/jwt）：
+   *   · 记住了账号 → 静默续期（与 401 走同一条单飞路径，不会重复登录）；
+   *   · 没记住 → 直接标记失效，设置页摆出登录框，而不是等用户点到收藏才发现。
+   * 启动时查一次，回前台再查一次（挂后台几天再回来，第一下操作就不必先失败一次）。
+   */
+  useEffect(() => {
+    const check = () => {
+      const token = sessionStore.token;
+      if (!token || !isTokenExpired(token)) return;
+      if (sessionStore.account) { void client.refreshSession(); return; }
+      client.markSessionExpired();
+    };
+    check();
+    const onVis = () => { if (document.visibilityState === "visible") check(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
 
   // 有 token 但会员资料缺失或本地有效期已过 → 用记住的账号静默续期（没记住账号就等用户手动登录）
   useEffect(() => {
@@ -924,8 +1133,34 @@ export default function App() {
           <button className="ghost" onClick={() => setLibPanel("history")}><ClockIcon size={16} /> 我的足迹</button>
         </div>
       )}
-      {!logged ? (
+      {/*
+        authStale 也要摆登录框：token 还在（会员资料仍显示）但会话已经死了，
+        继续显示会员中心只会让用户以为「收藏坏了」，而不是「该重新登录了」。
+      */}
+      {!logged || authStale ? (
         regOpen ? (
+          regStep === "verify" ? (
+          <form className="card" onSubmit={handleRegisterConfirm}>
+            <h2>邮箱验证</h2>
+            <p className="muted">注册信息已提交。官方现在要求再验一次邮箱：请到 {reg.email.trim() || "注册邮箱"} 查收验证码（邮件里是一串数字，不是点链接）。</p>
+            <label className="field">账号
+              <input value={reg.username} maxLength={50} autoComplete="username" onChange={(e) => patchReg({ username: e.target.value })} />
+            </label>
+            <label className="field">验证码
+              <input value={regCode} maxLength={10} inputMode="numeric" autoComplete="one-time-code" onChange={(e) => setRegCode(e.target.value)} />
+            </label>
+            <label className="field">账号密码
+              <input type="password" value={reg.password} maxLength={50} autoComplete="current-password" onChange={(e) => patchReg({ password: e.target.value })} />
+            </label>
+            <div className="form-actions">
+              <button type="button" className="ghost" onClick={() => setRegStep("form")}>返回注册</button>
+              <button disabled={state.busy}>{state.busy ? "验证中…" : "验证"}</button>
+            </div>
+            <button type="button" className="ghost" style={{ marginTop: 8, width: "100%" }} disabled={state.busy || resendLeft > 0} onClick={handleResendCode}>
+              {resendLeft > 0 ? resendLeft + " 秒后可重发验证码" : "没收到？重发验证码"}
+            </button>
+          </form>
+          ) : (
           <form className="card" onSubmit={handleRegister}>
             <h2>会员注册</h2>
             <label className="field">用户名
@@ -949,22 +1184,74 @@ export default function App() {
             <label className="row"><input type="checkbox" checked={reg.adult} onChange={(e) => patchReg({ adult: e.target.checked })} /> 我保证我已满18岁</label>
             <label className="row"><input type="checkbox" checked={reg.terms} onChange={(e) => patchReg({ terms: e.target.checked })} /> 我同意使用条款和隐私政策</label>
             <div className="form-actions">
-              <button type="button" className="ghost" onClick={() => setRegOpen(false)}>返回登录</button>
+              <button type="button" className="ghost" onClick={() => { setRegStep("form"); setRegOpen(false); }}>返回登录</button>
               <button disabled={state.busy}>{state.busy ? "注册中…" : "注册"}</button>
             </div>
           </form>
+          )
+        ) : forgotOpen ? (
+        <form className="card" onSubmit={handleForgot}>
+          <h2>找回密码</h2>
+          <p className="muted">填写注册时用的 EMAIL，官方会把重置密码的邮件发到那里。收不到先看垃圾箱，再等几分钟重试。</p>
+          <label className="field">EMAIL
+            <input type="email" value={forgotEmail} placeholder="email" autoComplete="email" onChange={(e) => setForgotEmail(e.target.value)} />
+          </label>
+          <div className="form-actions">
+            <button type="button" className="ghost" onClick={() => setForgotOpen(false)}>返回登录</button>
+            <button disabled={state.busy}>{state.busy ? "发送中…" : "发送重置邮件"}</button>
+          </div>
+        </form>
         ) : (
         <form className="card" onSubmit={handleLogin}>
           <h2>官方账号登录</h2>
+          {authStale && (
+            <p className="muted session-stale-hint">
+              会话已过期，请重新登录（收藏 / 评论 / 购买都需要登录态；账号已预填，只需输入密码）
+            </p>
+          )}
+          {authReason && <p className="muted session-stale-hint">自动续期失败：{authReason}</p>}
+          {/* 服务端明确拒绝凭据时的补充说明：把"不是网络问题"和核对办法讲清楚 */}
+          {loginHint && (
+            <p className="muted session-stale-hint">
+              {loginHint}{" "}
+              <button
+                type="button"
+                onClick={() => { void openExternal("https://18comic.vip/"); }}
+                style={{ background: "none", border: 0, padding: 0, color: "inherit", textDecoration: "underline", cursor: "pointer", font: "inherit" }}
+              >
+                打开官网
+              </button>
+            </p>
+          )}
           <label className="field">账号
             <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" />
           </label>
           <label className="field">密码
             <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" />
           </label>
-          <label className="row"><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> 记住登录（本地保存账号，用于刷新会话）</label>
+          {/* 服务端原文贴在表单里：顶部错误卡在页面最上方，登录框这里滚动后往往看不到 */}
+          {loginError && <p className="muted session-stale-hint" style={{ color: "#c4201d" }}>{loginError}</p>}
+          <label className="row"><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> 记住登录（本机保存账号，登录过期时自动续期；公用设备请取消）</label>
+          {/* 注册后没验证就关了 App 的账号，登录会一直失败：给一个回来补验证码的入口 */}
+          <p className="muted">
+            注册后没验证，或提示账号需要验证？{" "}
+            <button
+              type="button"
+              onClick={() => {
+                const p = loadRegPending();
+                // 预填优先级：暂存的注册信息 → 登录框里已经输入的账号；否则账号需要验证的人还得再背一遍用户名
+                patchReg({ username: p?.username || username.trim(), email: p?.email || reg.email });
+                setResendLeft(resendLeftOf(p));
+                setLoginHint(""); setLoginError(""); setRegStep("verify"); setRegOpen(true); patch({ error: "", msg: "" });
+              }}
+              style={{ background: "none", border: 0, padding: 0, color: "inherit", textDecoration: "underline", cursor: "pointer", font: "inherit" }}
+            >
+              去填邮箱验证码
+            </button>
+          </p>
           <div className="form-actions">
-            <button type="button" className="ghost" onClick={() => { setRegOpen(true); patch({ error: "", msg: "" }); }}>注册</button>
+            <button type="button" className="ghost" onClick={() => { setForgotEmail(username.includes("@") ? username.trim() : ""); setLoginHint(""); setLoginError(""); setForgotOpen(true); patch({ error: "", msg: "" }); }}>忘记密码</button>
+            <button type="button" className="ghost" onClick={() => { setRegStep("form"); setLoginHint(""); setLoginError(""); setRegOpen(true); patch({ error: "", msg: "" }); }}>注册</button>
             <button disabled={state.busy}>{state.busy ? "登录中…" : "登录"}</button>
           </div>
         </form>
@@ -1051,6 +1338,7 @@ export default function App() {
         <Collapse open={dnsOpen}>
           <div className="grow-body">
             <DnsGuide />
+      <NetDiagPanel />
           </div>
         </Collapse>
         {logged && (
@@ -1089,9 +1377,17 @@ export default function App() {
       {tab !== "settings" && (
       <section className="browse-page">
       <ErrorBoundary label="内容页">
+      {/*
+        tab-stage：切 tab 时内容 140ms 淡入 + 底栏图标弹一下（v3.19）。
+        key={tab} 让每次切换重建这一层 —— ContentView 本来就按 tab 换 key、整页重挂，
+        多这一层不改变任何状态语义；动画只在「切 tab」发生，返回详情/退出阅读器不会重播。
+        ⚠️ 只动 opacity：给整页加 transform 会给详情层/搜索层这些 fixed 子元素造 containing block。
+      */}
+      <div className="tab-stage" key={tab}>
       {tab === "home" && <ContentView key="home" />}
       {tab === "categories" && <ContentView key="categories" initialAction="categories" />}
       {tab === "search" && <ContentView key="search" initialAction="search" />}
+      </div>
       </ErrorBoundary>
       </section>
       )}

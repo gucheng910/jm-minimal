@@ -52,7 +52,13 @@ const TWO_LABEL_TLDS = new Set([
 
 export function domainRoot(input: string): string {
   let h = String(input || "").toLowerCase().trim();
-  h = h.replace(/^https?:\/\//, "").split(/[/?#]/)[0].split(":")[0];
+  h = h.replace(/^https?:\/\//, "").split(/[/?#]/)[0];
+  // IPv6 字面量（[::1] / 2001:db8::1）：没有「注册根」，原样返回，注册时按 IP 跳过。
+  // 必须在去端口之前判 —— 否则 split(":")[0] 会把它截成 "2001"。
+  if (h.startsWith("[") || (h.match(/:/g) || []).length > 1) return h;
+  h = h.split(":")[0]; // 去端口
+  // IPv4 字面量同理原样返回（原来 1.2.3.4 会被截成根 "3.4" 同步给主进程清洗池）
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) return h;
   const labels = h.split(".");
   if (labels.length < 2) return h;
   const lastTwo = labels.slice(-2).join(".");
@@ -69,13 +75,16 @@ export function registerDnsHosts(hosts: Array<string | null | undefined>): void 
   for (const h of hosts) {
     if (!h) continue;
     const root = domainRoot(h);
-    if (!root || /^d+.d+.d+.d+$/.test(root) || root.includes("*")) continue;
+    // IPv4 / IPv6 字面量没有可清洗的域名根，跳过
+    if (!root || /^\d+\.\d+\.\d+\.\d+$/.test(root) || root.includes(":") || root.includes("[") || root.includes("*")) continue;
     if (!registeredRoots.has(root)) {
       registeredRoots.add(root);
       changed = true;
     }
   }
-  if (changed) jmDns.sync([...registeredRoots]);
+  // sync 是 fire-and-forget 的登记动作：主进程桥同步抛错时绝不能打断
+  // 已成功的配置获取（与 set() 的 catch 语义对齐，2026-12-12 审查）。
+  if (changed) { try { jmDns.sync([...registeredRoots]); } catch { /* ignore */ } }
 }
 
 /** App 启动时调用一次：按偏好启用清洗 + 注册固定域名（线路表源、快速通道兜底） */

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  PAID_READ_NOTICE, READ_FAIL_NOTICE, emptyReadVerdict, prefetchReadId, resolveReadTarget
+  NO_CHAPTER_NOTICE, PAID_READ_NOTICE, READ_FAIL_NOTICE, emptyReadVerdict,
+  isBookWithoutChapters, prefetchReadId, resolveReadTarget
 } from "./readFlow";
 import type { AlbumDetail } from "./types";
 
@@ -104,5 +105,37 @@ describe("prefetchReadId：详情页要不要顺手预取正文", () => {
     expect(prefetchReadId({} as unknown as AlbumDetail)).toBeNull();
     expect(prefetchReadId(null)).toBeNull();
     expect(prefetchReadId(undefined)).toBeNull();
+  });
+});
+
+describe("isBookWithoutChapters：书级条目但目录为空（重试无意义的那一类）", () => {
+  const bookWithNoSeries = {
+    id: 500, name: "书", series_id: 500, series: []
+  } as unknown as AlbumDetail;
+
+  it("series_id 等于自身 id → 不是「书」，是这一话本身", () => {
+    expect(isBookWithoutChapters(bookWithNoSeries)).toBe(false);
+  });
+
+  it("series_id 指向别处且 series 为空 → 命中", () => {
+    expect(isBookWithoutChapters({
+      id: 500, name: "书", series_id: 900, series: []
+    } as unknown as AlbumDetail)).toBe(true);
+  });
+
+  it("series 有内容 → 不命中（有话可读，交给 resolveReadTarget 选一话）", () => {
+    expect(isBookWithoutChapters({
+      id: 500, name: "书", series_id: 900, series: [{ id: 501 }, { id: 502 }]
+    } as unknown as AlbumDetail)).toBe(false);
+  });
+
+  it("普通单本（没有 series_id）→ 不命中，不能误伤", () => {
+    expect(isBookWithoutChapters(base)).toBe(false);
+    expect(isBookWithoutChapters({ id: 1, series_id: "" } as unknown as AlbumDetail)).toBe(false);
+    expect(isBookWithoutChapters(null)).toBe(false);
+  });
+
+  it("文案里必须出现「换条线路」——这句话是给「重试没用」的场景用的", () => {
+    expect(NO_CHAPTER_NOTICE).toContain("换条线路");
   });
 });

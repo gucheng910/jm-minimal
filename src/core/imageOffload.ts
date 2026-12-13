@@ -7,25 +7,51 @@
  *      0 次网络请求 —— 这是"封面一下就出来"的关键，光靠解码优化做不到。
  *
  * 排队：**解码（用户在看）优先，预热（滚到后面才用）靠后**。两条队列共用一个 Worker，
- * 同时最多 4 张在途（一屏十几张，4 张足够喂满，又不会一次申请太多位图）。
+ * 在途上限由网络策略给出（core/net/profile 的 effectiveCoverConcurrency：Wi-Fi 8、低配 6、
+ * 4G 7 / 3G 6 / 2G 3 / 省流 4），每次出队现读 —— 弱网下调后新任务立刻被挡住，不再写死常量。
  *
  * 三条安全阀（任何一条触发都静默退回原来的 `<img>` 路径，观感与改造前一致）：
  *   1. **内核不支持**（没有 Worker / OffscreenCanvas / createImageBitmap）；
  *   2. **图床不给 CORS**：`fetch` 会失败 —— 按 **host** 拉黑，之后同一图床不再尝试，
  *      不会每张封面都白跑一次跨域请求（`<img>` 本来不需要 CORS，所以这条路更严格）；
- *   3. **超时/异常**：单张 6s 没回来就放弃这一次。
+ *   3. **超时/异常**：单张 10s 没回来只放弃这一次尝试（调用方退避续试），不拉黑、不永久退回。
  */
 import type { CoverJob, CoverReply } from "./imageWorker";
+import { effectiveCoverConcurrency } from "./net/profile";
 
-/** 单张封面的超时 */
-const JOB_TIMEOUT_MS = 6000;
-/** 同时在途的封面任务数 */
-const MAX_CONCURRENT = 4;
+/** 单张封面的超时：须大于 Worker 侧取字节超时（9s）+ 解码余量。上一版拉到 15s 后慢图床上封面在队列里干等太久、
+ * 还拖着不回落 <img>，实测反而更慢——10s 是「真实慢图多给点时间」与「死图及时止损」的折中。计时从任务发出时起算，不含排队时间 */
+const JOB_TIMEOUT_MS = 10000;
+/**
+ * 并发上限的注入口（测试/宿主用）：非 null 时压过网络策略。
+ * 正式路径每次出队现读 effectiveCoverConcurrency()（策略值 + 低配闸门都在 core/net/profile 收口）。
+ */
+let concurrencyOverride: number | null = null;
+
+/** 测试/宿主注入并发上限；传 null 恢复按网络策略取值 */
+export function setCoverConcurrency(n: number | null): void {
+  concurrencyOverride = n;
+}
+
+/** 当前并发上限（每次出队现读；非法值兜底 1，绝不让队列卡死） */
+function coverConcurrency(): number {
+  const n = Math.floor(Number(concurrencyOverride ?? effectiveCoverConcurrency()));
+  return Number.isFinite(n) && n >= 1 ? n : 1;
+}
 /** 目标尺寸上限（CSS px × dpr 之后的封顶）：再大的封面对列表也没有意义 */
 const MAX_TARGET_PX = 720;
 
 /** 拿不到 CORS 的图床：直接跳过 Worker 路径（键是 host） */
 const blockedHosts = new Set<string>();
+/** 各 host 的 CORS 失败连击数：单次失败也可能是网络抖动，攒够才拉黑 */
+const hostCorsFails = new Map<string, number>();
+const CORS_FAIL_BLOCK_AFTER = 3;
+
+/** 这个 host 是否已被确认不给 CORS（调用方据此决定是否永久退回 `<img>` 路径） */
+export function isCoverHostBlocked(url: string): boolean {
+  const host = hostOf(url);
+  return !!host && blockedHosts.has(host);
+}
 
 interface Pending {
   id: number;
@@ -43,12 +69,17 @@ interface Task {
   resolve: (reply: CoverReply | null) => void;
 }
 
-let worker: Worker | null | undefined; // undefined = 还没创建；null = 用不了
+let worker: Worker | null | undefined; // undefined = 还没创建；null = 冷却中（到期重建，不再整会话永久降级）
+let workerDeadUntil = 0;
+const WORKER_COOLDOWN_MS = 30000;
 let seq = 0;
 let inFlight = 0;
 const urgent: Task[] = [];
 const idle: Task[] = [];
 const pending = new Map<number, Pending>();
+/** 预热去重（同 URL 已在队列/在途就不再重复入队）与 idle 队列上限（翻列表时旧预热不无限积压） */
+const warmInFlight = new Set<string>();
+const IDLE_QUEUE_MAX = 60;
 
 function bumpStat(key: string, n = 1): void {
   if (typeof window === "undefined") return;
@@ -70,6 +101,7 @@ function hostOf(url: string): string {
 function dispose(reason: string): void {
   const w = worker;
   worker = null;
+  workerDeadUntil = Date.now() + WORKER_COOLDOWN_MS;
   try { w?.terminate(); } catch { /* ignore */ }
   for (const [, p] of pending) {
     window.clearTimeout(p.timer);
@@ -85,23 +117,32 @@ function dispose(reason: string): void {
 }
 
 function ensureWorker(): Worker | null {
+  if (worker === null && Date.now() >= workerDeadUntil) worker = undefined;
   if (worker !== undefined) return worker;
-  if (!imageOffloadAvailable()) { worker = null; return null; }
+  if (!imageOffloadAvailable()) { worker = null; workerDeadUntil = Date.now() + WORKER_COOLDOWN_MS; return null; }
   try {
     const w = new Worker(new URL("./imageWorker.ts", import.meta.url), { type: "module" });
     w.onmessage = (e: MessageEvent<CoverReply>) => {
       const reply = e.data;
       const p = pending.get(reply.id);
-      if (!p) return;
+      if (!p) {
+        // 迟到的回音（主线程已超时判负）：位图已转移过来，记得关掉别漏
+        if (reply.bitmap) { try { reply.bitmap.close(); } catch { /* ignore */ } }
+        return;
+      }
       pending.delete(reply.id);
       window.clearTimeout(p.timer);
       inFlight = Math.max(0, inFlight - 1);
       if (reply.ok) {
         if (reply.cached) bumpStat("__jmCoverHits");
         if (p.warm) bumpStat("__jmCoverWarm");
-      } else if (p.host) {
-        // 该图床大概率不给 CORS：拉黑，之后这个 host 一律走 <img>
-        blockedHosts.add(p.host);
+        if (p.host) hostCorsFails.delete(p.host);
+      } else if (p.host && reply.failKind === "cors") {
+        // 只有「疑似跨域拒绝」才累计拉黑证据：HTTP 错误/超时/解码失败多半是网络状态，
+        // 以前任何失败都一次拉黑整个图床，慢网下一张超时就能把整批封面打回 <img>。
+        const n = (hostCorsFails.get(p.host) || 0) + 1;
+        hostCorsFails.set(p.host, n);
+        if (n >= CORS_FAIL_BLOCK_AFTER) blockedHosts.add(p.host);
       }
       p.resolve(reply.ok ? reply : null);
       pump();
@@ -112,6 +153,7 @@ function ensureWorker(): Worker | null {
     return w;
   } catch (err) {
     worker = null;
+    workerDeadUntil = Date.now() + WORKER_COOLDOWN_MS;
     if (typeof console !== "undefined") console.log("[jmd] 封面 Worker 建不起来，走 <img>：" + String(err).slice(0, 80));
     return null;
   }
@@ -119,9 +161,9 @@ function ensureWorker(): Worker | null {
 
 /** 投递：先清空紧急队列，再轮到预热队列 */
 function pump(): void {
-  const w = worker;
+  const w = ensureWorker();
   if (!w) return;
-  while (inFlight < MAX_CONCURRENT) {
+  while (inFlight < coverConcurrency()) {
     const task = urgent.shift() || idle.shift();
     if (!task) return;
     inFlight += 1;
@@ -154,7 +196,23 @@ function enqueue(task: Omit<Task, "resolve">): Promise<CoverReply | null> {
   const host = hostOf(task.url);
   if (host && blockedHosts.has(host)) return Promise.resolve(null);
   return new Promise((resolve) => {
-    (task.warm ? idle : urgent).push({ ...task, resolve });
+    // 预热去重 + 上限：已在队列/在途的同 URL 直接兑现失败（调用方会退回 <img> 预取）；
+    // idle 超上限时丢最旧未派发预热，快速翻列表时旧预热不无限积留（2026-12-12 审查）
+    if (task.warm) {
+      if (warmInFlight.has(task.url)) { resolve(null); return; }
+      warmInFlight.add(task.url);
+      while (idle.length >= IDLE_QUEUE_MAX) {
+        const dropped = idle.shift();
+        if (!dropped) break;
+        warmInFlight.delete(dropped.url);
+        dropped.resolve(null);
+      }
+    }
+    const wrapped = (reply: CoverReply | null) => {
+      if (task.warm) warmInFlight.delete(task.url);
+      resolve(reply);
+    };
+    (task.warm ? idle : urgent).push({ ...task, resolve: wrapped });
     pump();
   });
 }
@@ -211,4 +269,6 @@ export function drawCover(canvas: HTMLCanvasElement, bmp: ImageBitmap): void {
 export function shutdownCoverWorker(): void {
   if (worker) dispose("主动关闭");
   worker = undefined;
+  workerDeadUntil = 0;
+  warmInFlight.clear();
 }

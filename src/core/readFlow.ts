@@ -114,3 +114,28 @@ export function resolveReadTarget(
   const chapter = resume || firstChapter(chapters);
   return { id: String(chapter.id), picked: true, chapter };
 }
+
+/**
+ * 书级条目但服务端**没给任何章节**。
+ *
+ * 形态：`/album` 回包里的 `series_id` 指向"书"，而 `series[]` 为空（或全被过滤）。
+ * 这时 resolveReadTarget 只能退回 id 本身，而 `/comic_read?id=<书 id>` 必定是
+ * 200 + 空 images（docs/36 §1 的实测）。**重试 / 换图源都救不了** ——
+ * 所以不能沿用"正文暂时没取到，请重试"，要让用户知道换重试没有意义。
+ */
+export const NO_CHAPTER_NOTICE =
+  "这本书的目录是空的（当前线路取不到任何一话），可能是服务端下架或未同步；换条线路或用官方 App 试试";
+
+/**
+ * 是不是"书级 but 目录为空"。
+ *
+ * 判据只认 `series_id`：它存在、且不等于自身 id（否则就是这一话本身）、且 `series[]` 为空。
+ * 三个条件缺一都不成立 —— 少判 `series_id` 会把普通单本误伤成"没有章节"。
+ */
+export function isBookWithoutChapters(d: AlbumDetail | null | undefined): boolean {
+  if (!d) return false;
+  const sid = d.series_id;
+  if (sid === undefined || sid === null || sid === "") return false;
+  if (String(sid) === String(d.id)) return false;
+  return !(Array.isArray(d.series) && d.series.length > 0);
+}

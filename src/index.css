@@ -15,7 +15,10 @@
   /* 次级文字（.muted / 元信息 / 13px）：原 #6F6E69 在纸上只有 4.47:1，未达 WCAG AA 的 4.5:1。
      改成 #68675F → 纸上 4.97、卡上 5.53，仍明显浅于 --ink-2（6.42），层级不变。
      复算：npm run contrast（tools/contrast-audit.mjs，读这里的真实令牌值） */
-  --ink-3: #68675F;
+  /* 2026-12-12 复审：门禁只验了 ink-3 × bg / surface 两组配对，漏掉 ink-3 × surface-2（#E6E4D9）——
+     设置行右侧值（.ditem .v / .grow .v）与所有 .muted 都吃这一档，实测只有 4.46:1（浅）/ 3.87:1（暗）。
+     浅色改 #63625B：surface-2 4.80、surface 5.96、bg 5.36（全部 ≥4.5）。 */
+  --ink-3: #63625B;
   --line: #DAD8CE;
   --line-strong: #CECDC3;
   /* 强调色：官方橙在界面里退场，选中/主操作统一用墨色（只保留在 App 图标与启动图） */
@@ -115,15 +118,30 @@
      ⚠️ 这些变量被全站 30 多处 transition 引用，漏定义会让所有过渡静默失效（2026-09-11 修复）
      改版前：4 个时长 token vs 27 处字面量（最高频 `0.15s ease` 出现 11 次，完全不走 token）——
      于是同一屏里"抽屉 260ms + 页面 320ms + 颜色 150ms"三套节奏各走各的曲线。 */
-  --t-press: 120ms;   /* 按压反馈：scale / opacity */
-  --t-fast: 150ms;    /* 颜色 / 背景变化 */
-  --t-ui: 220ms;      /* 控件状态变化：开关、折叠、箭头旋转 */
-  --t-enter: 280ms;   /* 入场：抽屉、浮层、列表项 */
-  --t-page: 320ms;    /* 页面转场 */
-  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --ease-emph: cubic-bezier(0.2, 0.9, 0.25, 1);
+  --t-press: 70ms;   /* 按压反馈：scale / opacity */
+  --t-fast: 110ms;    /* 颜色 / 背景变化 */
+  --t-ui: 180ms;      /* 控件状态变化：开关、折叠、箭头旋转 */
+  --t-enter: 240ms;   /* 入场：抽屉、浮层、列表项 */
+  --t-page: 220ms;
+  --t-page-pop: 200ms; /* pop 比 push 短一拍 */
+  --t-exit: 160ms;   /* 退场 ≈ 入场 × 0.65 */
+  --t-release: 170ms; /* 按压松开恢复（按下快、松开慢） */
+  --t-morph: 340ms;  /* 共享元素形变：要能看清路径 */    /* 页面转场 */
+  /* 详情层推拉（2026-12-12）：原来这条是全站最高频的一次状态切换，却用字面量 280ms +
+     自己一条 cubic-bezier，完全不走下面的令牌表 —— 改令牌时它永远不跟着动。 */
+  --t-nav: 280ms;
+  --ease-nav: cubic-bezier(0.3, 0, 0.1, 1);
+  --ease-out: cubic-bezier(0.24, 0.62, 0.34, 1); /* 入场：起始斜率 4.0→2.6，不再“推一把” */
+  --ease-in: cubic-bezier(0.4, 0, 0.6, 0.4);    /* 退场：加速离场（原先全用 ease-out 减速退出） */
+  --ease-inout: cubic-bezier(0.45, 0, 0.2, 1);  /* 形变/位移：两端都在屏上，须带加速段 */
+  --ease-emph: cubic-bezier(0.45, 0, 0.2, 1); /* 旧名保留，与 --ease-inout 同形（形变专用） */
   --ease-drawer: cubic-bezier(0.32, 0.72, 0.35, 1);
   --ease-linear: linear;
+  /* 行高刻度：原来全站 51 处 line-height 有 10 种取值，仅"长正文"就有 1.65/1.7/1.75 三个，
+     同一语义在不同页面各走各的。收敛成三档（正文/控件/紧凑）。 */
+  --lh-tight: 1.25;
+  --lh-ui: 1.5;
+  --lh-body: 1.7;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto,
     "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --top-h: 54px;
@@ -134,6 +152,22 @@
 * { -webkit-tap-highlight-color: transparent; box-sizing: border-box; }
 
 html { background: var(--bg); }
+/**
+ * 桌面端滚动条：浅色主题下 Chromium 给的是系统冷灰条，压在暖纸 --bg 上像"一块没设计过的灰"。
+ * 用令牌着色 + 收细一档。阅读器自己那套（`html.jm-reading` 隐藏 / `data-jm-rsb` 三档）
+ * 特异度更高，不会被这条覆盖。
+ */
+html { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+@supports selector(::-webkit-scrollbar) {
+  html::-webkit-scrollbar { width: 10px; height: 10px; }
+  html::-webkit-scrollbar-track { background: transparent; }
+  html::-webkit-scrollbar-thumb {
+    background: var(--line-strong);
+    border: 2px solid var(--bg);
+    border-radius: var(--r-pill);
+  }
+  html::-webkit-scrollbar-thumb:hover { background: var(--ink-3); }
+}
 
 /* ---- 暗色模式 ---- */
 [data-theme="dark"] {
@@ -143,7 +177,9 @@ html { background: var(--bg); }
   --surface-2: #2D2A26;
   --ink: #CECDC3;
   --ink-2: #9F9D96;
-  --ink-3: #878580;
+  /* 暗色同理改 #95938D：surface-2 4.64、surface 5.34、bg 6.22；与 --ink-2(#9F9D96) 的
+     相对亮度仍差一档，层级不塌（原 #878580 在 surface-2 上只有 3.87）。 */
+  --ink-3: #95938D;
   --line: #343331;
   --line-strong: #3E3C3A;
   --brand: #CECDC3;
@@ -411,7 +447,15 @@ body {
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+  /* 中文行首标点（「（，。）默认会吃掉半个字宽，行首看起来是缩进的。`text-spacing-trim`
+     是现代中文排版的标准做法；不支持的内核整条忽略，零风险渐进增强。 */
+  text-spacing-trim: trim-start;
 }
+
+/* 自制下拉刷新要与浏览器的下拉刷新/滚动链隔离：PWA / 浏览器里 Chrome 自己的下拉刷新
+   会和 .ptr-wrap 同时触发 —— 内容被下移的同时页面还在做原生 overscroll，
+   观感是"发飘、位移是双份的"。老内核不认这条声明，自然忽略。 */
+html { overscroll-behavior-y: contain; }
 
 #root { min-height: var(--vh100); }
 
@@ -477,7 +521,10 @@ body {
   justify-content: center;
   transition: background var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out), transform var(--t-press) var(--ease-out);
 }
-.menu-btn:hover { background: var(--surface-2); color: var(--ink); }
+/* 触屏收口：hover 只是视觉反馈，统一包进 (hover: hover)；触摸设备的 :hover 会"粘住"（点完按钮一直亮着）。 */
+@media (hover: hover) {
+  .menu-btn:hover { background: var(--surface-2); color: var(--ink); }
+}
 .menu-btn:active { transform: scale(0.9); background: var(--surface-2); }
 
 .top-actions { display: flex; align-items: center; gap: 2px; }
@@ -497,7 +544,9 @@ body {
   justify-content: center;
   transition: background var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out), transform var(--t-press) var(--ease-out);
 }
-.top-actions button:hover { background: var(--surface-2); color: var(--ink); }
+@media (hover: hover) {
+  .top-actions button:hover { background: var(--surface-2); color: var(--ink); }
+}
 .top-actions button:active { transform: scale(0.9); background: var(--surface-2); }
 
 /* ---------- 底部导航：白玻璃 ---------- */
@@ -554,22 +603,22 @@ button {
   background: var(--black);
   color: var(--btn-ink);
   cursor: pointer;
-  transition: transform var(--t-press) var(--ease-out),
-    opacity var(--t-press) linear,
+  /* 按压「按下快、松开慢」：base 用 --t-release（170ms）收尾，:active 期间用 --t-press（70ms）。
+     于是按下立刻有反馈、松开缓一拍回位；而不是两个方向同为 70ms。
+     （--t-release 在此之前是**定义但零引用**的死 token，注释写的意图从未落地。） */
+  transition: transform var(--t-release) var(--ease-out),
+    opacity var(--t-release) linear,
     background var(--t-fast) var(--ease-out),
     box-shadow var(--t-fast) var(--ease-out);
   user-select: none;
   touch-action: manipulation;
 }
-button:active { transform: scale(0.96); }
-button:disabled { opacity: 0.45; cursor: default; transform: none; }
-@media (hover: none) {
-  /* 触屏设备：关闭悬停态，避免"粘住"的 hover 背景 */
-  button.ghost:hover { background: var(--surface); }
-  .menu-btn:hover, .top-actions button:hover { background: transparent; color: var(--ink-2); }
-  .list-item:hover { box-shadow: none; transform: none; }
+button:active {
+  transform: scale(0.96);
+  /* 与上面 transition 的属性顺序一一对应：按下那一刻四个属性全部切到快档 */
+  transition-duration: var(--t-press), var(--t-press), var(--t-fast), var(--t-fast);
 }
-
+button:disabled { opacity: 0.45; cursor: default; transform: none; }
 /* 次级按钮 */
 button.ghost {
   background: var(--surface);
@@ -577,7 +626,9 @@ button.ghost {
   border: 1px solid var(--line-strong);
   box-shadow: var(--sh-1);
 }
-button.ghost:hover { background: var(--surface-2); }
+@media (hover: hover) {
+  button.ghost:hover { background: var(--surface-2); }
+}
 button.ghost:active { background: var(--surface-2); }
 
 select, input, textarea {
@@ -608,8 +659,12 @@ a:focus-visible,
 .reader-rail:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 2px;
-  border-radius: var(--r-xs);      /* 22px 宽的长条：直角描边会显得很硬 */
 }
+/* 圆角只能给这条 22px 宽的长条单独写：它原来写在上面那份共享块里，
+   于是**所有** button/.chip/.theme-toggle 在键盘聚焦瞬间从 12px / 999px 突变成 4px 方角
+   （PC 端 Tab 一圈，控件形状全变）。现代 Chromium 的 outline 会自动跟随元素自身圆角，
+   其余控件删掉这条即可。 */
+.reader-rail:focus-visible { border-radius: var(--r-xs); }
 button:focus:not(:focus-visible),
 .theme-toggle:focus:not(:focus-visible) {
   outline: none;
@@ -718,6 +773,8 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   padding: var(--s1) 0;
   animation: rise-in var(--t-enter) var(--ease-out) both;
 }
+/* 卡片布局/绘制隔离：滚动时重排面积锁在单卡内（contain 布局隔离，WebView 57 支持，纯渐进增强） */
+.list > * { contain: layout paint style; }
 
 .list-item {
   display: flex;
@@ -734,7 +791,10 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   transition: transform var(--t-press) var(--ease-out);
 }
 .list-item { content-visibility: auto; contain-intrinsic-size: auto 230px; }
-.list-item:active { transform: scale(0.97); }
+/* 卡片按压**不缩放**：滚动中手指压住时 scale 会"咬住"滚动。
+   但必须补圆角：父级铺的是直角底色，而封面自己带 12px 圆角 ——
+   按下时四个角会各露出一个直角小三角。 */
+.list-item:active { background: var(--surface-2); border-radius: var(--r-md); }
 
 /* 封面自己带 12px 圆角（原来靠卡片裁切，现在卡片没了） */
 .list-item > .thumb-box,
@@ -1047,7 +1107,7 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   inset: 0;
   background: linear-gradient(90deg, transparent, var(--line-strong), transparent);
   transform: translateX(-100%);
-  animation: shimmer 1.5s linear infinite;
+  animation: shimmer 1.4s cubic-bezier(0.4, 0, 0.6, 0.4) infinite;
 }
 @keyframes shimmer {
   to { transform: translateX(100%); }
@@ -1180,12 +1240,19 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   max-height: 82vh;
   overflow: auto;
   box-shadow: 0 -12px 40px rgba(16,15,15,0.16);
-  /* 从下沿进、从下沿出；入场 280ms，出场 220ms（出口更快，非对称） */
+  /* 从下沿进、从下沿出。时长与曲线都该分工：
+     入场 240ms（--t-enter）+ 减速落位；出场 160ms（--t-exit）+ **加速离开**。
+     原来出场只换了时长、曲线仍继承 --ease-emph（那是"两端都在屏上"的加速-减速曲线），
+     于是抽屉退场前 1/3 几乎不动、最后一截才窜出去，观感"先发黏、再甩走"。 */
   transform: translateY(0);
   transition: transform var(--t-enter) var(--ease-emph);
 }
 .source-drawer[data-entering] { transform: translateY(101%); transition: none; }
-.source-drawer[data-closed] { transform: translateY(101%); transition-duration: var(--t-ui); }
+.source-drawer[data-closed] {
+  transform: translateY(101%);
+  transition-duration: var(--t-exit);
+  transition-timing-function: var(--ease-in);
+}
 .source-drawer::before {
   content: "";
   display: block;
@@ -1226,7 +1293,9 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   border-radius: var(--r-md); box-shadow: none;
 }
 .app-sheet .sheet-actions button:last-child { background: var(--accent); color: var(--accent-ink); font-weight: var(--fw-medium); }
-.app-sheet .sheet-actions button:last-child:hover { background: var(--accent); opacity: 0.92; }
+@media (hover: hover) {
+  .app-sheet .sheet-actions button:last-child:hover { background: var(--accent); opacity: 0.92; }
+}
 .app-sheet .sheet-result { margin: 0; padding: var(--s3) var(--s5) 0; font-size: var(--fs-body-sm); color: var(--ink-2); line-height: 1.7; }
 
 /* ---------- 会员中心 ---------- */
@@ -1239,7 +1308,9 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   box-shadow: var(--sh-1);
   font-size: var(--fs-body-sm);
 }
-.settings-page .card button:hover { background: var(--surface-2); }
+@media (hover: hover) {
+  .settings-page .card button:hover { background: var(--surface-2); }
+}
 .settings-page .card button:active { background: #E6E4D9; }
 /* 登录/注册：两个按钮并排，注册为次级样式（全页只留一个黑底主按钮） */
 .settings-page form.card .form-actions { display: flex; gap: 10px; margin-top: var(--s3); }
@@ -1293,15 +1364,20 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   background: linear-gradient(rgba(0, 0, 0, 0.74), rgba(0, 0, 0, 0.12) 22%, rgba(0, 0, 0, 0.12) 68%, rgba(0, 0, 0, 0.8));
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--t-ui) var(--ease-out);
+  transition: opacity var(--t-exit) linear;
 }
-.reader-toolbar.show { opacity: 1; pointer-events: auto; }
-.rt-top { display: flex; align-items: center; gap: 10px; padding: 0 var(--s3); transform: translateY(-6px); transition: transform var(--t-enter) var(--ease-out); }
-.rt-bottom { padding: 0 var(--s3); transform: translateY(6px); transition: transform var(--t-enter) var(--ease-out); }
+.reader-toolbar.show { opacity: 1; pointer-events: auto; transition: opacity 160ms linear; }
+.rt-top { display: flex; align-items: center; gap: 10px; padding: 0 var(--s3); transform: translateY(-12px); transition: transform var(--t-exit) var(--ease-in); }
+.rt-bottom { padding: 0 var(--s3); transform: translateY(12px); transition: transform var(--t-exit) var(--ease-in); }
 .reader-toolbar.show .rt-top,
-.reader-toolbar.show .rt-bottom { transform: none; }
+.reader-toolbar.show .rt-bottom { transform: none; transition: transform 200ms var(--ease-out); }
 .rt-title { flex: 1; min-width: 0; font-size: var(--fs-body); color: var(--reader-ink-2); }
-.rt-page { flex: none; font-size: var(--fs-body-sm); color: var(--reader-ink-3); }
+.rt-page {
+  flex: none; font-size: var(--fs-body-sm); color: var(--reader-ink-3);
+  /* 这是全 App 更新最频繁的数字（每翻一页都变）。比例数字会让 "1 / 128" → "12 / 128"
+     宽度跳动，把居中的工具条挤偏；等宽数字纹丝不动。 */
+  font-variant-numeric: tabular-nums;
+}
 .rt-progress { height: 2px; border-radius: var(--r-xs); background: rgba(255, 255, 255, 0.18); margin-bottom: var(--s4); overflow: hidden; }
 .rt-progress i {
   display: block; height: 100%; width: 100%; background: #fff;
@@ -1394,9 +1470,13 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   border-radius: var(--r-sm);
   transition: background var(--t-press) linear, opacity var(--t-press) linear;
 }
-.reader-toolbar button:hover { background: rgba(255, 255, 255, 0.14); }
+@media (hover: hover) {
+  .reader-toolbar button:hover { background: rgba(255, 255, 255, 0.14); }
+}
 .reader-toolbar button.btn-deseam.on { background: var(--reader-accent); color: #100F0F; font-weight: var(--fw-bold); }
-.reader-toolbar button.btn-deseam.on:hover { background: #fff; }
+@media (hover: hover) {
+  .reader-toolbar button.btn-deseam.on:hover { background: #fff; }
+}
 .reader-toolbar button:disabled { opacity: 0.35; }
 /* 阅读器内弹窗（更快的源 / 换话 / 选话缓存）：底部抽屉，z-index 高于阅读器工具栏与缓存中心 overlay */
 .reader-sheet-backdrop { z-index: 210; }
@@ -1440,7 +1520,9 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   cursor: pointer;
   transition: background var(--t-press) linear, color var(--t-press) linear;
 }
-.sheet-head .sheet-close:hover { background: var(--surface-2); color: var(--ink); }
+@media (hover: hover) {
+  .sheet-head .sheet-close:hover { background: var(--surface-2); color: var(--ink); }
+}
 .sheet-head .sheet-close:active { transform: scale(0.94); }
 .sheet-row .title { padding: 0; font-size: var(--fs-body); font-weight: var(--fw-bold); color: var(--ink); }
 .sheet-row .muted { padding: 3px 0 0; font-size: var(--fs-meta); color: var(--ink-2); }
@@ -1477,7 +1559,9 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   color: var(--accent-ink);
   font-weight: var(--fw-bold);
 }
-.sheet-actions button:last-child:hover { background: var(--accent); }
+@media (hover: hover) {
+  .sheet-actions button:last-child:hover { background: var(--accent); }
+}
 .sheet-actions button:disabled { opacity: 0.5; }
 /* 换话弹窗顶部的「下一话」：在 × 之下、话列表之上。
    连载一话读完接着看下一话是最高频动作，不该逼用户回列表里找那一行。 */
@@ -1498,7 +1582,9 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   box-shadow: var(--sh-1);
   cursor: pointer;
 }
-.chap-next:hover { background: var(--ink); opacity: 0.92; }
+@media (hover: hover) {
+  .chap-next:hover { background: var(--ink); opacity: 0.92; }
+}
 .chap-next:active { transform: scale(0.99); }
 .chap-next:disabled { opacity: 0.5; cursor: default; background: var(--surface-2); color: var(--ink-2); }
 .chap-next .chev { font-size: var(--fs-title); line-height: 1; opacity: 0.85; }
@@ -1524,22 +1610,23 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
 .jm-figure + .jm-figure { margin-top: -2px; z-index: 1; }
 /* 就绪后淡入（只动 opacity，零位移；低配模式会被全局动效压制掉） */
 .jm-figure[data-ready] > .jm-page,
-.jm-figure[data-ready] > .scramble-canvas { animation: jm-img-in 140ms var(--ease-out) both; }
+.jm-figure[data-ready] > .scramble-canvas { animation: jm-img-in 220ms cubic-bezier(0.4, 0, 0.2, 1) both; }
 /* 阅读器窗口化：一页滚出窗口会被卸载成占位盒，滚回来时重新挂载。
    `data-known`（本话亮过）的那几页不再淡入 —— 否则快速往回翻会像在一帧帧闪光；
    "首次看到这一页"仍然照旧淡入，观感与改造前一致。 */
 .jm-figure[data-known][data-ready] > .jm-page,
 .jm-figure[data-known][data-ready] > .scramble-canvas { animation: none; }
 .jm-single-wrap[data-ready] > .jm-single,
-.jm-single-wrap[data-ready] > .scramble-canvas { animation: jm-img-in 140ms var(--ease-out) both; }
-/* 单页方向滑入：前进从右滑入、后退镜像（180ms）；快速连点由 JS 置 data-dir=none 只淡入（防动画堆积） */
+.jm-single-wrap[data-ready] > .scramble-canvas { animation: jm-img-in 220ms cubic-bezier(0.4, 0, 0.2, 1) both; }
+/* 单页方向滑入：前进从右滑入、后退镜像（--t-page-pop = 200ms，pop 比 push 短一拍）；
+   快速连点由 JS 置 data-dir=none 只淡入（防动画堆积） */
 @keyframes jm-page-next { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: none; } }
 @keyframes jm-page-prev { from { opacity: 0; transform: translateX(-24px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: no-preference) {
   .jm-single-wrap[data-dir="next"][data-ready] > .jm-single,
-  .jm-single-wrap[data-dir="next"][data-ready] > .scramble-canvas { animation: jm-page-next 180ms var(--ease-out) both; }
+  .jm-single-wrap[data-dir="next"][data-ready] > .scramble-canvas { animation: jm-page-next var(--t-page-pop) var(--ease-inout) both; }
   .jm-single-wrap[data-dir="prev"][data-ready] > .jm-single,
-  .jm-single-wrap[data-dir="prev"][data-ready] > .scramble-canvas { animation: jm-page-prev 180ms var(--ease-out) both; }
+  .jm-single-wrap[data-dir="prev"][data-ready] > .scramble-canvas { animation: jm-page-prev var(--t-page-pop) var(--ease-inout) both; }
 }
 /* 阅读区关掉浏览器自带的滚动锚定：高度自校正由 JS 的 keepAnchor 负责，
    两层同时补偿会叠加成"跳两次"（部分内核还没有这个特性，关了也不影响） */
@@ -1598,7 +1685,9 @@ h3 { font-size: var(--fs-body); margin: var(--s1) 0; }
   padding: 7px var(--s4);
   font-size: var(--fs-body-sm);
 }
-.reader-wrap .row button:hover { background: var(--reader-hover); }
+@media (hover: hover) {
+  .reader-wrap .row button:hover { background: var(--reader-hover); }
+}
 .reader-wrap .muted { color: var(--reader-ink-3); font-size: var(--fs-meta); }
 
 /* ---------- 阅读器右侧页进度浮标（拖动圆点跳页，替代系统滚动条：与 1.8.3 行为一致） ---------- */
@@ -1682,9 +1771,11 @@ html.jm-reading::-webkit-scrollbar { width: 0; height: 0; }
   border: 1px solid #3E3C3A;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
 }
-.reader-rail:hover .reader-thumb-num {
-  background: #2e333d;
-  border-color: #4a4f5a;
+@media (hover: hover) {
+  .reader-rail:hover .reader-thumb-num {
+    background: #2e333d;
+    border-color: #4a4f5a;
+  }
 }
 
 /* ---------- 沉浸模式 ---------- */
@@ -1740,7 +1831,7 @@ html.jm-reading::-webkit-scrollbar { width: 0; height: 0; }
 .cache-tabs { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin: var(--s1) 0 var(--s4); }
 .cache-tabs .tabs { padding-bottom: var(--s3); margin: 0; }
 .cache-clear { flex: none; padding-bottom: var(--s3); }
-.cache-empty { padding: 48px var(--s1); text-align: center; display: block; font-size: var(--fs-body-sm); }
+.cache-empty { padding: var(--s7) var(--s1); text-align: center; display: block; font-size: var(--fs-body-sm); }   /* 48px 不在任何刻度上，收到 --s7(40) */
 /* 离线阅读：保持 fixed 全屏层，覆盖在首页内容之上（与首页同级，不参与文档流拼接） */
 .cache-overlay-reader { padding: 0; background: #100F0F; }
 
@@ -1769,6 +1860,11 @@ html.jm-reading::-webkit-scrollbar { width: 0; height: 0; }
   color: var(--ink-2); cursor: pointer; font: inherit; font-size: var(--fs-body-sm);
   background: none; border: 0; padding: 0;
   transition: opacity var(--t-press) linear;
+  /* 命中区：文本本身只有 ~19.5px 高，而这一条承载「重下 / 删除 / 清理全部缓存」这类
+     **破坏性**操作（且删除没有二次确认）。纵向用 padding 撑到 ~33px，再用等量负 margin
+     抵消 —— 视觉一个像素都不动，只有可点区域变大（顺带满足 WCAG 2.5.8 的 24×24 下界）。 */
+  padding: 7px 0;
+  margin: -7px 0;
 }
 .op-link:active { opacity: 0.6; }
 /* 清理/删除/重下进行中：该项变淡并暂时不可点（避免连点与"点了没反应"） */
@@ -1944,7 +2040,9 @@ button.ghost.danger { color: var(--err); border-color: var(--line-strong); }
 
 /* ---------- 阅读器缓存按钮 ---------- */
 .reader-toolbar button.btn-cached { opacity: 0.38; cursor: default; }
-.reader-toolbar button.btn-cached:hover { background: rgba(255,255,255,0.09); }
+@media (hover: hover) {
+  .reader-toolbar button.btn-cached:hover { background: rgba(255,255,255,0.09); }
+}
 
 .chip-label { color: var(--ink-3); font-size: var(--fs-body-sm); font-weight: var(--fw-bold); margin-right: 2px; letter-spacing: 0.3px; }
 /* ---------- 使用须知弹窗 ---------- */
@@ -2027,8 +2125,11 @@ button.ghost.danger { color: var(--err); border-color: var(--line-strong); }
 .toast[data-leaving] { opacity: 0; transform: translateY(12px) scale(0.98); transition-duration: var(--t-fast); }
 
 /* ---------- 动效 ---------- */
+/* 全局廉价赢项：去掉点击延迟/双击缩放与安卓默认蓝色高亮块（老内核不认 touch-action 时自然忽略） */
+* { -webkit-tap-highlight-color: transparent; }
+button, a, .card { touch-action: manipulation; }
 @keyframes rise-in {
-  from { opacity: 0; transform: translateY(6px); }
+  from { opacity: 0; transform: translateY(10px); }
   to { opacity: 1; transform: translateY(0); }
 }
 @keyframes fade-in {
@@ -2039,7 +2140,15 @@ button.ghost.danger { color: var(--err); border-color: var(--line-strong); }
 @keyframes jm-img-in {
   from { opacity: 0; }
 }
-.thumb.in { animation: jm-img-in 140ms var(--ease-out) both; }
+.thumb.in { animation: jm-img-in 220ms cubic-bezier(0.4, 0, 0.2, 1) both; }
+.thumb.known { animation: none; } /* 已亮过一帧的封面重挂载零动画：图在缓存里，不再闪烁“重新加载” */
+/* 滚动中到达的图不淡入（直接显示）：淡入事件与惯性滚动叠加就是“涩”，弱网下逐张淡入更是连串“蹦”。
+   html[data-scrolling] 由 App 全局滚动监听（capture，含阅读器 overlay）置位，停稳 120ms 摘除。 */
+html[data-scrolling] .thumb.in,
+html[data-scrolling] .jm-figure[data-ready] > .jm-page,
+html[data-scrolling] .jm-figure[data-ready] > .scramble-canvas,
+html[data-scrolling] .jm-single-wrap[data-ready] > .jm-single,
+html[data-scrolling] .jm-single-wrap[data-ready] > .scramble-canvas { animation: none; }
 
 @media (prefers-reduced-motion: reduce) {
   /* 循环动画（骨架扫光 / 转圈）直接停；循环和一次性动画都不要"动" */
@@ -2063,15 +2172,36 @@ button.ghost.danger { color: var(--err); border-color: var(--line-strong); }
    *   `.ditem .switch i`（抽屉开关滑钮）、`.tag-block-toggle-knob`（标签屏蔽开关滑钮，
    *   而且它用的是**过冲**曲线 cubic-bezier(.3,.9,.4,1.1) —— 前庭敏感的人最难受的一类）、
    *   `.tos-card`（使用须知弹窗的 scale 入场）。
-   * 按钮本身不用列：`button` 已经在名单里，`.nav-item`/`.sortbtn`/`.ed-card` 都是 `<button>`。 */
+   * 按钮本身不用列：`button` 已经在名单里，`.nav-item`/`.sortbtn`/`.ed-card` 都是 `<button>`。
+   *
+   * v3.18 又补了 4 个 —— 这次不是"父级在名单里"，而是**伪元素 / 非按钮元素**（`button` 规则盖不到）：
+   *   `.theme-toggle-switch::after`（设置页开关的圆钮横移）、`.ptr-arrow`（下拉箭头的旋转，
+   *   它是 span、且角度由 JS 逐帧写内联 transform，名单是唯一能压住它的地方）、
+   *   `.dns-arrow` / `.d-fold-caret`（两处折叠箭头旋转）。四者的共同点：只做"方向提示"，
+   *   对前庭敏感的人零信息增量 —— 直接归零成瞬时到位即可。 */
   .toast, .drawer-backdrop, .tos-backdrop, .source-drawer, .side-drawer, .menu-backdrop,
-  .collapse, .d-desc, .sr-layer, .page-push, .page-scrim, .ind, .ptr-wrap, .ptr-indicator,
+  .collapse, .d-desc, .sr-layer, .page-push, .page-scrim, .detail-layer, .ind, .ptr-wrap, .ptr-indicator,
   .rt-progress i, .progress-fill, .update-progress-fill, .reader-toolbar, .rt-top, .rt-bottom,
   .thumb, button, .btn, .chip, .tk, .ditem, .grow, .sheet-row, .list-item, .sheet-head .sheet-close,
-  .nav-item svg, .grow .chev, .ditem .switch i, .tag-block-toggle-knob, .tos-card {
+  .nav-item svg, .grow .chev, .ditem .switch i, .tag-block-toggle-knob, .tos-card,
+  .theme-toggle-switch::after, .ptr-arrow, .dns-arrow, .d-fold-caret {
     transition-property: opacity, color, background-color, border-color, box-shadow !important;
   }
 }
+/* 阅读器「熄灯」幕布（v3.19）：从点击点扩出的纯黑圆。
+   JS 只改 transform/opacity（合成器属性），低配 / 减少动态效果时调用方直接不走这条路径。
+   z-index 800：盖过详情层(50)、底栏(60)、搜索层(200+)、弹层(300)，但留给 toast。 */
+.jm-curtain {
+  position: fixed;
+  z-index: 800;
+  border-radius: 50%;
+  background: #000;
+  pointer-events: auto;
+  transform: scale(0);
+  transform-origin: center center;
+  will-change: transform, opacity;
+}
+
 /* ============================================================
    DNS 加速引导（DnsGuide）
    风格目标：与 tag-block / card / ghost 一致，简约可折叠
@@ -2350,26 +2480,46 @@ button.ghost.danger { color: var(--err); border-color: var(--line-strong); }
    列表 ↔ 详情 推拉转场（View Transitions API）
    旧页左移缩小变暗，新页从右滑入；返回时反向。浏览器不支持时自动降级为瞬时切换。
    ============================================================ */
+/* 位移收敛到 8%/12% + 纯 opacity：去掉 scale 与 brightness(filter)——全视口 filter 是逐帧离屏通道、是掉帧主因，
+   22%/100% 大位移在暗色 UI 里是“滑门”观感。明暗层次交给页面自身，不再逐帧滤镜。 */
 @keyframes jmNavOutLeft {
-  from { transform: none; filter: brightness(1); }
-  to { transform: translateX(-22%) scale(0.96); filter: brightness(0.82); }
+  from { transform: none; opacity: 1; }
+  to { transform: translateX(-8%); opacity: 0; }
 }
 @keyframes jmNavInRight {
-  from { transform: translateX(100%); }
-  to { transform: none; }
+  from { transform: translateX(12%); opacity: 0; }
+  to { transform: none; opacity: 1; }
 }
 @keyframes jmNavOutRight {
-  from { transform: none; }
-  to { transform: translateX(100%); }
+  /* pop 旧页（详情）：先停住陪封面飞回去（0–62% 基本不动），最后一截才右移淡出——
+     提前淡出会先透出下层列表、且与 340ms 的封面 morph 时间线打架，是“返回难看”的主因 */
+  0% { transform: none; opacity: 1; }
+  62% { transform: translateX(2%); opacity: 1; }
+  100% { transform: translateX(10%); opacity: 0; }
 }
 @keyframes jmNavInLeft {
-  from { transform: translateX(-22%) scale(0.96); filter: brightness(0.82); }
-  to { transform: none; filter: brightness(1); }
+  /* pop 新页（列表）：封面落位后才淡入到位；深滚恢复在头几帧内完成，压住前段不露脸
+     可避免「先看到列表顶部、再跳到原位」的两次跳动 */
+  0% { transform: translateX(-6%); opacity: 0; }
+  55% { transform: translateX(-3%); opacity: 0; }
+  100% { transform: none; opacity: 1; }
 }
+/* 返回列表的手动退场浮层：详情原样在浮层内（自带滚动、位置已回滚到退出前），260ms 右移淡出；
+   列表在浮层下已就位并恢复滚动——不依赖任何快照，任何内核表现一致 */
+/* （旧）返回列表的手动退场浮层 .detail-exit-overlay 已删除：
+   详情不再"另起一份组件塞进浮层"，而是本身就是一个常驻浮层（见下方 .detail-layer）。
+   旧写法有四个硬伤：
+     · `inset: 0` 在 WebView 57 上整条被丢弃 → 浮层没有定位边、盖不满屏（文末 @supports 补丁里也没有它）；
+     · 退场计时是 290ms 墙钟，而同一次提交要重新挂载整屏列表 + 完整第二份详情页，
+       老设备上首帧根本赶不上 → 浮层在画出第一帧之前就被摘掉 = 没有动画的硬切；
+     · 浮层里那份详情是**活的组件**：它的视差读 window.scrollY（此刻那是列表的位置），
+       头图在退场途中被位移放大；
+     · 列表重挂载必然重播 .list 的 rise-in 与封面淡入。 */
 ::view-transition-old(root),
 ::view-transition-new(root) {
-  animation-duration: 340ms;
-  animation-timing-function: cubic-bezier(0.32, 0.72, 0.35, 1);
+  /* 用令牌而不是字面量：--t-page 就是 220ms，但改令牌时这条必须跟着动 */
+  animation-duration: var(--t-page);
+  animation-timing-function: cubic-bezier(0.3, 0, 0.1, 1);
   animation-fill-mode: both;
 }
 html[data-nav="push"]::view-transition-old(root) { animation-name: jmNavOutLeft; }
@@ -2378,10 +2528,18 @@ html[data-nav="pop"]::view-transition-old(root) { animation-name: jmNavOutRight;
 html[data-nav="pop"]::view-transition-new(root) { animation-name: jmNavInLeft; }
 /* 共享元素（封面 morph）：比根级推拉略长一拍（360ms），让图片落位成为转场的收尾动作；
    命名规则见 AlbumCard.nameCoverForTransition / AlbumDetail 头图 effect */
+html[data-nav="pop"]::view-transition-old(root),
+html[data-nav="pop"]::view-transition-new(root) { animation-duration: var(--t-morph); } /* pop 与封面 morph 同步收尾（340ms），不再详情先透明、封面还在飞 */
 ::view-transition-group(*) {
-  animation-duration: 360ms;
-  animation-timing-function: cubic-bezier(0.2, 0.9, 0.25, 1);
+  animation-duration: var(--t-morph);
+  animation-timing-function: cubic-bezier(0.45, 0, 0.2, 1);
 }
+::view-transition-group(jm-cover) { border-radius: 8px; overflow: clip; }
+/* 标题共享元素（v3.19）：几何跟着组走（--t-morph 340ms，与封面同一条时间线），
+   但文字**只做 120ms 交叉淡** —— 340ms 的文字重影会糊成一片，读者的眼睛会跟丢。
+   命名规则见 AlbumCard.nameCoverForTransition（列表侧）与 AlbumDetail 的标题 effect（详情侧）。 */
+::view-transition-old(jm-title),
+::view-transition-new(jm-title) { animation-duration: var(--t-fast); }
 
 /* 详情入场编排：信息块依次浮起（28ms 步梯、上限 168ms）。编辑态（data-drag-list）不参与；
    含头图的块整块豁免——它由共享元素转场接管，叠 rise 会让 morph 目标在动画中位移、
@@ -2404,30 +2562,40 @@ html[data-nav="pop"]::view-transition-new(root) { animation-name: jmNavInLeft; }
 .state-box { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--s2); padding: var(--s6) var(--s4); }
 .state-ico { width: 44px; height: 44px; border-radius: 50%; background: var(--surface-2); color: var(--ink-2); display: flex; align-items: center; justify-content: center; font-size: var(--fs-title); }
 .state-title { font-size: var(--fs-body); font-weight: var(--fw-bold); color: var(--ink); }
-.state-desc { font-size: var(--fs-sm); color: var(--ink-2); line-height: 1.6; max-width: 32em; }
+.state-desc { font-size: var(--fs-body-sm); color: var(--ink-2); line-height: 1.6; max-width: 32em; }
 @keyframes detail-rise {
   from { opacity: 0; transform: translateY(10px); }
   to { opacity: 1; transform: none; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .detail-card:not([data-drag-list]) > * {
-    animation: detail-rise 260ms var(--ease-out) both;
+  /* 🚨 只给**不支持 View Transitions 的内核**播这段步梯（2026-12-12 复审）。
+     它原来是无条件的，而这正是"进入详情时新快照是一张空纸"的成因：
+     VT 的"新快照"在 DOM 提交后立刻抓，此刻前 6 个块因为 fill-mode:both + 0~120ms 延迟
+     计算值就是 opacity:0 —— 浏览器抓到的详情页只有底色，220ms 交叉淡入的是一张空纸，
+     VT 结束伪元素摘掉、真 DOM 才露内容，观感是"先糊一下、末尾再弹一下"。
+     也不能靠 html[data-nav] 期间压制：动画只是被隐藏，data-nav 摘掉后仍会重播/续播，还是两段。
+     正确的分界是**能力**而非**某一次导航**：支持 view-transition-name（Chromium 111+）→
+     转场由 VT 承担，rise 永不参与；不支持（WebView 57~110，没有 VT）→ 这段步梯才是唯一动效。 */
+  @supports not (view-transition-name: none) {
+    .detail-card:not([data-drag-list]) > * {
+      animation: detail-rise var(--t-enter) var(--ease-out) both;
+    }
+    .detail-card:not([data-drag-list]) > *:nth-child(2) { animation-delay: 24ms; }
+    .detail-card:not([data-drag-list]) > *:nth-child(3) { animation-delay: 48ms; }
+    .detail-card:not([data-drag-list]) > *:nth-child(4) { animation-delay: 72ms; }
+    .detail-card:not([data-drag-list]) > *:nth-child(5) { animation-delay: 96ms; }
+    .detail-card:not([data-drag-list]) > *:nth-child(6) { animation-delay: 120ms; }
+    .detail-card:not([data-drag-list]) > *:nth-child(n+7) { animation-delay: 120ms; }
+    .detail-card:not([data-drag-list]) > *:has(.d-cover-box) { animation: none; }
   }
-  .detail-card:not([data-drag-list]) > *:nth-child(2) { animation-delay: 28ms; }
-  .detail-card:not([data-drag-list]) > *:nth-child(3) { animation-delay: 56ms; }
-  .detail-card:not([data-drag-list]) > *:nth-child(4) { animation-delay: 84ms; }
-  .detail-card:not([data-drag-list]) > *:nth-child(5) { animation-delay: 112ms; }
-  .detail-card:not([data-drag-list]) > *:nth-child(6) { animation-delay: 140ms; }
-  .detail-card:not([data-drag-list]) > *:nth-child(n+7) { animation-delay: 168ms; }
-  .detail-card:not([data-drag-list]) > *:has(.d-cover-box) { animation: none; }
 }
 /* 全局外观面板：取色器与档案行 */
 .ts-colors { display: flex; gap: 14px; margin-top: 10px; flex-wrap: wrap; }
-.ts-color { display: inline-flex; align-items: center; gap: 7px; font-size: var(--fs-sm); color: var(--ink-2); cursor: pointer; }
+.ts-color { display: inline-flex; align-items: center; gap: 7px; font-size: var(--fs-body-sm); color: var(--ink-2); cursor: pointer; }
 .ts-color input[type="color"] { width: 44px; height: 30px; padding: 2px; border: 1px solid var(--line); border-radius: var(--r-sm); background: none; cursor: pointer; }
 .ts-bgimg { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; align-items: flex-start; }
 .ts-profile-name { flex: 1; min-width: 140px; }
-.ts-profile-row { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-top: 1px solid var(--line); font-size: var(--fs-sm); }
+.ts-profile-row { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-top: 1px solid var(--line); font-size: var(--fs-body-sm); }
 .ts-profile-name2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
 .ts-profile-date { color: var(--ink-3); flex: none; }
 .ts-search { width: 100%; margin-bottom: 10px; }
@@ -2441,8 +2609,10 @@ html[data-nav="pop"]::view-transition-new(root) { animation-name: jmNavInLeft; }
    让这些元素在 VT 期间瞬间到位，动画只由 VT 承担。 */
 html[data-nav] .sr-layer,
 html[data-nav] .page-push,
-html[data-nav] .page-scrim {
+html[data-nav] .page-scrim,
+html[data-nav] .detail-layer {
   transition: none !important;
+  animation: none !important;
 }
 
 /* 顶栏 / 底栏 固定在原地，不参与推拉 */
@@ -2476,7 +2646,9 @@ html[data-nav] .page-scrim {
   border-radius: var(--r-sm);
   transition: opacity var(--t-press) var(--ease-out);
 }
-.link:hover { text-decoration: underline; text-underline-offset: 2px; }
+@media (hover: hover) {
+  .link:hover { text-decoration: underline; text-underline-offset: 2px; }
+}
 .link:active { transform: none; opacity: 0.6; }
 .meta-sep { color: var(--ink-3); }
 
@@ -2506,6 +2678,62 @@ html[data-nav] .page-scrim {
   transition: opacity var(--t-page) linear;
 }
 .page-scrim.on { opacity: 1; }
+
+/* ============================================================
+   详情层：盖在列表上的常驻浮层（列表在详情期间**不卸载**）
+   ------------------------------------------------------------
+   为什么是它：返回时"详情退场、列表停在原滚动深度"不需要任何快照/配对——
+   列表一直都在原位，详情只是从它上面滑走。于是没有重新挂载、没有滚动恢复轮询、
+   没有 rise-in 重播、没有封面重放淡入，也没有"列表先在顶部再跳回原位"的那一帧。
+
+   ⚠️ 定位边一律写 top/right/bottom/left，不用 inset：WebView 57 会把 inset 整条丢掉
+      （文末 @supports not (inset: 0) 补丁里也补了它，双保险）。
+   ⚠️ z-index 50：必须低于顶栏/底栏(60)、遮罩(195)、搜索层(200+)——
+      详情页本来就是在玻璃顶栏下面滚动的。
+   ⚠️ 内边距复刻 .app：浮层脱离文档流后不再继承它的 padding。
+   ============================================================ */
+.detail-layer {
+  position: fixed;
+  top: 0; right: 0; bottom: 0; left: 0;
+  z-index: 50;
+  max-width: 860px;
+  margin: 0 auto;
+  box-sizing: border-box;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;   /* 老内核没有它，靠 body.jm-scroll-lock 兜底 */
+  background: var(--bg);
+  padding: calc(var(--top-h) + 4px) 20px calc(var(--nav-h) + 20px);
+  padding-bottom: calc(var(--nav-h) + 20px + env(safe-area-inset-bottom));
+  /* 只动 transform/opacity；与 .page-push 的过渡合并成一条，别让两条互相覆盖 */
+  transition: transform var(--t-nav) var(--ease-nav), opacity var(--t-exit) linear;
+  /* ⚠️ will-change **不能常驻**：这个层是 position:fixed 的整屏元素，详情浏览一次可能几分钟，
+     常驻等于长期占着一张全屏独立合成层（≈10MB 显存），个别内核上还会让滚动走合成器慢路径。
+     只在真正转场的那 280ms 里挂（见下面的 .enter / .out）。 */
+}
+/* 返回：同一个浮层整体右移滑出（不做淡出——半透明详情叠在列表上就是"透出下层"的观感）。
+   pointer-events: none 让退场途中点不到它，列表照常可点。 */
+.detail-layer.out {
+  /* 🚨 translateX(100%) 只移"浮层自身宽度"(max-width 860px)，而浮层是 margin:auto 居中的：
+     视口 > 860 时它移不出去 —— 1180 默认窗残留 160px、1440 残留 290px、2560 残留 850px，
+     280ms 动画最后一帧是"列表右缘粘着一块详情页"，到 460ms 兜底才突然消失。
+     calc(50vw + 50%) 恒等于"视口宽"：left=(W-w)/2 加上 W/2+w/2 = W，任何宽度都正好滑出边界。
+     浮层是 position:fixed，不会给文档制造横向滚动。 */
+  transform: translateX(calc(50vw + 50%));
+  pointer-events: none;
+  will-change: transform;
+}
+/* 入场：只在这次导航**不会**走 View Transitions 时由 JS 挂上（见 ContentView.openDetail）。
+   用 keyframes 而不是 transition：transition 需要"先画一帧起始态"，那 1~2 帧里浮层还在屏外、
+   底下是列表 = 先透出下层；keyframes 挂载即起播，没有空档。 */
+@keyframes detail-layer-enter {
+  from { transform: translateX(100%); }
+  to { transform: none; }
+}
+.detail-layer.enter {
+  animation: detail-layer-enter var(--t-nav) var(--ease-nav) both;
+  will-change: transform;
+}
 /* 搜索页在前台时锁住底层页面滚动 */
 body.jm-scroll-lock { overflow: hidden; }
 
@@ -2562,6 +2790,25 @@ body.jm-scroll-lock { overflow: hidden; }
   pointer-events: auto;
   transition: transform var(--t-page) var(--ease-emph), visibility 0s;
 }
+/* 从标签胶囊「生长」出来的搜索层（v3.19）：关闭位不再是屏幕外的一条，而是以胶囊为原点
+   缩成一粒（原点/比例由行内 --sr-origin / --sr-scale 给）。返回时反向收缩回胶囊 ——
+   与「点的小东西会长大」是同一套语法（封面 → 详情）。只动 transform/opacity；
+   reduce 下 .sr-layer 已在名单里，transform 被归零。 */
+.sr-layer[data-origin="1"] { transform-origin: var(--sr-origin, 50% 50%); }
+.sr-layer[data-origin="1"]:not(.open) { transform: scale(var(--sr-scale, 0.82)); }
+/* 内容**延迟**淡入：生长前半拍只让「整层底色」（那张卡）变大 —— 文字若跟着一起缩放着走，
+   前 100ms 全是糊的；等卡长到接近全屏再把内容显出来，读起来才是「这一页从标签里长出来」。 */
+.sr-layer[data-origin="1"] .sr-head,
+.sr-layer[data-origin="1"] .sr-body { opacity: 0; transition: opacity 110ms linear; }
+.sr-layer[data-origin="1"].open {
+  transition: transform var(--t-page) var(--ease-nav), visibility 0s;
+}
+.sr-layer[data-origin="1"].open .sr-head,
+.sr-layer[data-origin="1"].open .sr-body { opacity: 1; transition: opacity 160ms var(--ease-out) 90ms; }
+/* 从搜索层里的详情返回（snap-open：原地出现）时内容必须立刻可见：
+   那种场景没有「生长」，再补一段延时淡入会显得整页在闪。 */
+.sr-layer[data-origin="1"].open.sr-positioning .sr-head,
+.sr-layer[data-origin="1"].open.sr-positioning .sr-body { opacity: 1; transition: none !important; }
 .sr-head {
   display: flex;
   align-items: center;
@@ -2594,7 +2841,7 @@ body.jm-scroll-lock { overflow: hidden; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sr-count { display: block; font-size: var(--fs-body-sm); color: var(--ink-3); line-height: 1.5; margin-top: 2px; }
+.sr-count { display: block; font-size: var(--fs-body-sm); color: var(--ink-3); line-height: var(--lh-ui); margin-top: 2px; font-variant-numeric: tabular-nums; }
 .sr-body {
   flex: 1;
   min-height: 0;
@@ -2608,6 +2855,18 @@ body.jm-scroll-lock { overflow: hidden; }
 .sr-more { justify-content: center; }
 .sr-sentinel { height: 1px; }
 [data-theme="dark"] .page-scrim { background: rgba(0, 0, 0, 0.42); }
+
+/* ---- v3.19 页面级微动效（都只动 opacity/transform，reduce 下被全局规则压成瞬时）---- */
+/* tab 切换：内容 140ms 淡入。⚠️ 刻意**不用 translate**：整页位移会给详情层/搜索层
+   这些 fixed 子元素造一个 containing block，切 tab 后 200ms 内打开详情会错位。 */
+@keyframes tab-fade { from { opacity: 0.35; } to { opacity: 1; } }
+.tab-stage { animation: tab-fade 160ms var(--ease-out) both; }
+/* 底栏图标：切到当前 tab 时轻弹一下（0→42% 放大 12%，回落） */
+@keyframes nav-pop { 0% { transform: scale(1); } 42% { transform: scale(1.12); } 100% { transform: scale(1); } }
+.nav-item.active svg { animation: nav-pop 220ms var(--ease-inout); }
+/* 列表卡片「接住」封面：返回详情时封面落回卡片，卡片收拢 1.5% 作为落地反馈（一次性） */
+@keyframes card-land { from { transform: scale(1.015); } to { transform: none; } }
+.list-item[data-landed="1"] .thumb-box { animation: card-land 180ms var(--ease-out); transform-origin: center center; }
 
 /* App 级错误兜底页：出错时至少保留可读信息与重试入口 */
 .err-page {
@@ -2805,7 +3064,7 @@ svg.ic.sm { width: 15px; height: 15px; }
   padding: var(--s2); text-align: center;
   font-size: var(--fs-caption); line-height: 1.4; color: var(--ink-3);
 }
-.d-stat { margin: var(--s2) 0 0; font-size: var(--fs-caption); color: var(--ink-3); letter-spacing: 0.02em; }
+.d-stat { margin: var(--s2) 0 0; font-size: var(--fs-caption); color: var(--ink-3); letter-spacing: 0.02em; font-variant-numeric: tabular-nums; }
 .d-actors { margin: var(--s4) 0 0; }
 
 /* —— v7.1 四宫格（作者 / 话数·页数 / JM号 / 收录）：2×2，每列齐头 —— */
@@ -2901,7 +3160,37 @@ svg.ic.sm { width: 15px; height: 15px; }
   color: var(--ink-3); transition: transform var(--t-fast) var(--ease-out);
 }
 .d-fold-caret.on { transform: rotate(90deg); }
-.d-fold-body { padding-bottom: var(--s2); }
+.d-fold-body { padding-bottom: var(--s2); position: relative; }
+/* 折叠面板展开：「纸被翻开」—— 布局instant（老内核不能动 height，注释见上），只让内容落位：
+   ① 面板顶边一条发丝线从左扫到右（scaleX 0→1，像纸的翻边）；
+   ② 内容前 6 行 6px 升起 + 淡入、18ms 步进（与详情页 detail-rise 同一套语法，只是更短更近）。
+   两者都只动 transform/opacity；「减少动态效果」时被全局 animation-duration 规则压成瞬时。 */
+@keyframes fold-sweep { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@keyframes fold-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.d-fold-body::before {
+  content: "";
+  /* top: -1px：盖住行头那条静态发丝线（.d-fold-head 的 inset 阴影正好在上一像素行），
+     否则两条 1px 相邻会读成 2px 的粗线 */
+  position: absolute; left: 0; right: 0; top: -1px; height: 1px;
+  background: var(--line-strong);
+  transform-origin: left center;
+  animation: fold-sweep 160ms var(--ease-out) both;
+  pointer-events: none;
+}
+/* 三种面板的内容都是「一层容器 + 若干行」：目录 .chap-list>.chap-row / 评论 .comments>.comment-item /
+   相关 .related-block>.list>.list-item。用 > * > * 统一命中，不绑定具体类名；
+   「查看全部」「加载更多」这类动作行也跟着升起，观感一致。 */
+/* 节拍：线先走 30ms，行再落（170ms、14ms 步进）—— 先「翻开」再「落位」，符合物理顺序 */
+.d-fold-body > * > * { animation: fold-in 170ms var(--ease-out) 30ms both; }
+.d-fold-body > * > *:nth-child(2) { animation-delay: 44ms; }
+.d-fold-body > * > *:nth-child(3) { animation-delay: 58ms; }
+.d-fold-body > * > *:nth-child(4) { animation-delay: 72ms; }
+.d-fold-body > * > *:nth-child(5) { animation-delay: 86ms; }
+.d-fold-body > * > *:nth-child(6) { animation-delay: 100ms; }
+.d-fold-body > * > *:nth-child(n+7) { animation-delay: 100ms; }
+/* 第 9 行起不参与（评论可能几十条）：再往上加只会让低端机同时合成几十层，
+   而它们本来就在首屏之下，读者看不到那一下升起。 */
+.d-fold-body > * > *:nth-child(n+9) { animation: none; }
 .chap-list { margin-top: var(--s2); max-width: var(--measure); }
 .chap-row {
   display: flex; align-items: center; gap: 12px; width: 100%;
@@ -2943,7 +3232,7 @@ svg.ic.sm { width: 15px; height: 15px; }
    当前话仍有 `.on` 加粗，不会丢"我在哪"。 */
 .detail-card[data-dl-chap="grid2"] .chap-tag { display: none; }
 .d-desc {
-  font-size: var(--fs-body); line-height: 1.7; letter-spacing: 0.01em; color: var(--ink-2);
+  font-size: var(--fs-body); line-height: var(--lh-body); letter-spacing: 0.01em; color: var(--ink-2);
   margin: var(--s5) 0 0; max-width: var(--measure);   /* 24px（原 12px）：简介与动作区之间要分开 */
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   /* 折叠态 = 2 行高；展开时由行内 style 给完整高度（JS 量，不动画到 auto） */
@@ -3068,6 +3357,9 @@ svg.ic.sm { width: 15px; height: 15px; }
   /* 文字/控件块：锁 640 居中，剩下的留白 */
   .card, .tabs, .toolrow, .catrow, .searchbar, .seg { max-width: var(--col); margin-left: auto; margin-right: auto; }
   .settings-page { max-width: var(--col); margin-left: auto; margin-right: auto; }
+/* 设置页也是底栏 tab 之一：从别的 tab 切过来时同样淡入（view-hidden 是 display:none，
+   摘掉它的那一刻动画才开始，不会在启动时先播一遍） */
+.settings-page:not(.view-hidden) { animation: tab-fade 160ms var(--ease-out) both; }
 
   /* 长文：再收到 476（约 34 汉字，见 W3C clreq） */
   .d-title, .d-desc, .d-meta, .actrow, .comment-body, .book-desc { max-width: var(--measure); }
@@ -3173,6 +3465,8 @@ svg.ic.sm { width: 15px; height: 15px; }
 .ditem.repo-link { margin-top: var(--s3); }
 
 /* ---------- 设置页（v6）：分组卡 + 账号/签到展开 ---------- */
+/* 会话过期提示（设置页登录框顶部）：一行说明 + 与表单留一点气口 */
+.session-stale-hint { margin: 0 0 var(--s3); line-height: 1.6; color: var(--err); }
 .member-title { margin: var(--s1) 0 var(--s4); font-size: var(--fs-title); font-weight: var(--fw-medium); letter-spacing: -0.005em; }
 .settings-page .group { background: var(--surface); border-radius: var(--r-lg); overflow: hidden; margin-bottom: var(--s4); }
 .settings-page .grow {
@@ -3412,13 +3706,21 @@ svg.ic.sm { width: 15px; height: 15px; }
      gap: 8px → 半距 4px。 */
   .d-tags { margin-right: -4px; margin-bottom: -4px; }
   .d-tags > * { margin-right: 4px; margin-bottom: 4px; }
+  /* ---- 2026-12-12 全量审查补齐（scan:gap 红的那 5 处）---- */
+  .state-box > * + * { margin-top: var(--s2); }
+  .ts-color > * + * { margin-left: 7px; }
+  .ts-bgimg > * + * { margin-top: 10px; }
+  .ts-profile-row > * + * { margin-left: 8px; }
+  /* .ts-colors 是换行容器（gap: 14px）：负半距 + 子项半距 */
+  .ts-colors { margin-right: -7px; margin-bottom: -7px; }
+  .ts-colors > * { margin-right: 7px; margin-bottom: 7px; }
 }
 
-/* 老内核没有 inset 简写：这 10 个铺满层会塌成 0×0（弹层遮罩、返回提示、纯占位图兜底文字都靠它） */
+/* 老内核没有 inset 简写：这些铺满层会塌成 0×0（弹层遮罩、返回提示、纯占位图兜底文字都靠它） */
 @supports not (inset: 0) {
   .thumb-fallback, .skeleton-meta::after, .skeleton-thumb::after, .skeleton-title i::after,
   .skeleton-row .skeleton-title::after, .menu-backdrop, .drawer-backdrop, .reader-toolbar,
-  .cache-overlay, .age-gate, .tos-backdrop, .page-scrim, .sr-layer {
+  .cache-overlay, .age-gate, .tos-backdrop, .page-scrim, .sr-layer, .detail-layer {
     top: 0; right: 0; bottom: 0; left: 0;
   }
 }
@@ -3469,6 +3771,12 @@ html[data-lowfx="1"] .skeleton-meta::after { animation-duration: 1.5s !important
 html[data-lowfx="1"] .top-bar,
 html[data-lowfx="1"] .bottom-nav,
 html[data-lowfx="1"] .toast { background: var(--surface); }
+/* ⚠️ 只换不透明底色是不够的：视觉产出已经为 0，但合成器仍要为两块 fixed 区域逐帧
+   采样 + 模糊它们下面的滚动内容。低配模式的判据就是"高级特性是净负担"
+   （见 core/lowfx.ts 文件头），这里是**纯浪费**，必须一起关掉。 */
+html[data-lowfx="1"] .top-bar,
+html[data-lowfx="1"] .bottom-nav,
+html[data-lowfx="1"] .toast { backdrop-filter: none; -webkit-backdrop-filter: none; }
 /* 阴影同样吃合成层，低配模式去掉大阴影，只保留分隔线 */
 html[data-lowfx="1"] .side-drawer,
 html[data-lowfx="1"] .app-sheet,
@@ -3505,6 +3813,13 @@ html[data-lowfx="1"] .cache-overlay .cache-body { box-shadow: none; }
 /* 浮层头部右侧按钮组（管理 + 关闭）。注意 `.cache-header > button` 只匹配直接子元素，
    这里按钮被包进 .lib-actions，所以把图标按钮的外观在这条规则里补齐。 */
 .lib-actions { display: flex; align-items: center; gap: 4px; flex: none; margin-left: auto; }
+/* 收藏夹切换条：可横滚的胶囊行（老内核不认 gap，用 margin-left 兜） */
+.lib-folders { display: flex; align-items: center; overflow-x: auto; padding-bottom: var(--s2); margin-bottom: var(--s2); scrollbar-width: none; }
+.lib-folders::-webkit-scrollbar { display: none; }
+.lib-folders > * { flex: 0 0 auto; }
+.lib-folders > * + * { margin-left: 8px; }
+/* 收藏列表底部：已加载进度 / 续页失败重试 / 总数 */
+.lib-foot { padding: var(--s5) 0 var(--s2); text-align: center; font-size: var(--fs-body-sm); }
 .lib-actions > .ghost {
   width: 38px;
   height: 38px;
@@ -4086,8 +4401,10 @@ html[data-lowfx="1"] .cache-overlay .cache-body { box-shadow: none; }
    槽位在任何时候都是可拖的，描边只表达"这里可以点/可以拖"。
 */
 .ed-editing .ed-blk.ed-sel .ed-slot,
-.ed-editing .ed-hero.ed-open .ed-slot,
-.ed-editing .ed-slot:hover { outline: 1px dotted var(--line-strong); outline-offset: -1px; }
+.ed-editing .ed-hero.ed-open .ed-slot { outline: 1px dotted var(--line-strong); outline-offset: -1px; }
+@media (hover: hover) {
+  .ed-editing .ed-slot:hover { outline: 1px dotted var(--line-strong); outline-offset: -1px; }
+}
 .ed-editing .ed-slot.ed-sel { outline: 2px solid var(--brand); outline-offset: -2px; }
 .ed-editing .ed-slot.ed-drag {
   position: relative; z-index: 3;

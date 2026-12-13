@@ -49,6 +49,9 @@ export function measureImage(label: string, url: string, timeoutMs = 6000, tag?:
       window.clearTimeout(timer);
       img.onload = null;
       img.onerror = null;
+      // 超时后顺手掐掉下载：只摘回调不算完，图片请求还在耗带宽。
+      // ⚠️ 不能写 `img.src = ""` —— 空串会解析成文档地址，反而多发一次页面请求。
+      img.removeAttribute("src");
       resolve({ label, url, ms: Math.round(performance.now() - start), ok, tag });
     };
     const timer = window.setTimeout(() => finish(false), timeoutMs);
@@ -92,6 +95,26 @@ export function pickFastestSource(samples: SpeedSample[], expressTag = "0"): Spe
   const official = ok.filter((s) => String(s.tag ?? "") !== String(expressTag));
   const pool = official.length > 0 ? official : ok;
   return pool.reduce((best, s) => (s.ms < best.ms ? s : best), pool[0]);
+}
+
+/**
+ * 图源测速的**统一入口**：先 Range 验真图（几百字节出结论），
+ * 只有判断不了（图床不给 CORS 头，拿不到状态/字节）才回落整图 `<img>` 解码。
+ *
+ * 为什么要统一：启动选优（`api.measureShuntHosts`）与阅读器内「更快的源」原来是两套口径 ——
+ * 前者 Range（到首字节的耗时），后者整图解码（总耗时）。弱网下整图 6s 常常**全部超时**，
+ * 于是同一个源"启动时测得出来、进了阅读器却全失败"，最后只能弹一句「所有图源均测速失败」。
+ * `api.measureShuntHosts` 里那段 Range→img 的写法就是这里的策略，这里抽成公共函数给阅读器用。
+ *
+ * ⚠️ 口径提醒：Range 样本的 ms 是 TTFB，回落样本是整图总耗时，两者不可直接比大小
+ * （见 `measureImageByRange` 的说明）。回落的源本来就多半有问题，把它算作劣势可以接受。
+ */
+export async function measureImagesSmart(items: SpeedItem[], rangeMs = 4000, imgMs = 6000): Promise<SpeedSample[]> {
+  const out = await Promise.all(items.map(async (x) => {
+    const ranged = await measureImageByRange(x.label, x.url, rangeMs, x.tag).catch(() => null);
+    return ranged ?? measureImage(x.label, x.url, imgMs, x.tag);
+  }));
+  return out.sort((a, b) => (a.ok === b.ok ? a.ms - b.ms : a.ok ? -1 : 1));
 }
 
 /**
@@ -151,10 +174,21 @@ export async function measureImageByRange(label: string, url: string, timeoutMs 
     let first: Uint8Array;
     const reader = resp.body && typeof resp.body.getReader === "function" ? resp.body.getReader() : null;
     if (reader) {
-      const { value, done } = await reader.read();
+      // 首块可能被拆得 <12B（WEBP 魔数要 12 字节）：读满 12B 或 EOF 再判，
+      // 只看第一块会把好图床误杀。最多读 5 次，避免异常流里空块导致死循环。
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (let i = 0; i < 5 && total < 12; i++) {
+        const { value, done } = await reader.read();
+        if (done || !value || !value.byteLength) break;
+        chunks.push(value);
+        total += value.byteLength;
+      }
       try { void reader.cancel(); } catch { /* 忽略取消失败 */ }
-      if (done || !value) return { label, url, ms: elapsed(), ok: false, tag };
-      first = value;
+      if (total === 0) return { label, url, ms: elapsed(), ok: false, tag };
+      first = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { first.set(c, off); off += c.byteLength; }
     } else {
       first = new Uint8Array(await resp.arrayBuffer()).slice(0, 2048);
     }

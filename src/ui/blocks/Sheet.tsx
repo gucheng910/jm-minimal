@@ -1,6 +1,8 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useSheetTransition } from "../../hooks/useSheetTransition";
+import { useBackHandler } from "../../hooks/useBackHandler";
+import { popSheetLock, pushSheetLock } from "../../core/uiLocks";
 
 /**
  * 底部弹层外壳（遮罩 + 面板 + 头部）。
@@ -63,6 +65,38 @@ export function Sheet({
   children
 }: SheetProps) {
   const { mounted, entering, closing } = useSheetTransition(open, exitMs);
+
+  /**
+   * 系统返回键：**浮层自己消费**（2026-12-12 复审）。
+   *
+   * 不能只靠"注册顺序"：`jm:back` 按监听器注册顺序派发，而 App(抽屉) → ContentView →
+   * 阅读器都是先注册的父级，返回键会被它们提前吃掉。所以两件事一起做：
+   *   ① 打开期间 pushSheetLock()，让父级看到 hasOpenSheet() 而主动放行
+   *      —— 与阅读器那 4 个弹层用的是同一套机制（ContentView / CacheCenter 都已判它）；
+   *   ② 自己再注册一个"只有打开时才消费"的处理器。
+   *
+   * 少了这条的实际后果（真机可复现）：
+   *   · 搜索/分类页上开着「排序」「更多分类」按返回 → emit jm:back 无人消费 →
+   *     App.handleBack 走 setTab("home")，**整页跳回首页**，浮层随卸载一起消失；
+   *   · 首页上开着「换源」按返回 → 弹"再按一次退出"，**第二次直接 exitApp()**，浮层从未关闭。
+   *
+   * 处理器里必须用 ref 读 open：Sheet 通常是常驻挂载的（`<Sheet open={x}>`），
+   * 关闭态若不判 open 就会把本该交给页面的返回键吃掉（连"再按一次退出"都触发不了）。
+   */
+  const openRef = useRef(open);
+  openRef.current = open;
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useBackHandler(() => {
+    if (!openRef.current) return false;
+    closeRef.current();
+  }, []);
+  useEffect(() => {
+    if (!open) return;
+    pushSheetLock();
+    return () => popSheetLock();
+  }, [open]);
+
   if (!mounted) return null;
 
   const node = (

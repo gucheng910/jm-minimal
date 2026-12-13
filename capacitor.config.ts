@@ -32,10 +32,12 @@ const config: CapacitorConfig = {
     loggingBehavior: "production",
     // 仅诊断构建开启：JM_WEBVIEW_DEBUG=1 时允许 adb forward 到 WebView DevTools（release 默认关闭）
     webContentsDebuggingEnabled: process.env.JM_WEBVIEW_DEBUG === "1",
-    // 只有老内核构建关掉：Capacitor 的 Bridge 在开启时会调用 android.webkit.ServiceWorkerController，
-    // 而那个类 **API 24 才有** —— 在 Android 6（API 23）上直接 NoClassDefFoundError 崩在启动。
-    // 本项目 App 内不需要 Service Worker 代理（PWA 才用），所以老内核包关掉即可。
-    resolveServiceWorkerRequests: process.env.JM_NO_SW !== "1"
+    // 默认关掉：Capacitor 的 Bridge 在开启时会调用 android.webkit.ServiceWorkerController，
+    // 而那个类 **API 24 才有** —— 在 Android 6（API 23，minSdkVersion 已降到 23）上直接
+    // NoClassDefFoundError 崩在启动。本项目 App 内不需要 Service Worker 代理（PWA 才用，
+    // 且原生壳在 pwa.ts 里本就跳过注册），所以所有构建默认关闭；确有代理需求时才用
+    // JM_SW_PROXY=1 显式开启（那种构建只能给 API 24+ 设备用）。
+    resolveServiceWorkerRequests: process.env.JM_SW_PROXY === "1"
   }
 };
 

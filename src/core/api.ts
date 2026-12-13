@@ -1,15 +1,20 @@
-import { APP_VERSION, CONTENT_SECRET, FALLBACK_SHUNT_KEYS, HEAL_COOLDOWN_MS, LINE_FAIL_STREAK, LINE_PROBE_ROUNDS, TOKEN_SECRET, UI_KEYS } from "./constants";
+import { APP_VERSION, CONTENT_SECRET, FALLBACK_SHUNT_KEYS, HEAL_COOLDOWN_MS, LINE_FAIL_STREAK, LINE_PROBE_ROUNDS, NET_ETAG_ENABLED, NET_HEDGE_ENABLED, NET_HEDGE_MIN_MS, NET_SINGLE_FLIGHT_ENABLED, NET_SWR_ENABLED, TOKEN_SECRET, UI_KEYS } from "./constants";
 import { aesEcbDecrypt, md5Hex } from "./crypto";
 import { API_PATHS } from "./endpoints";
 import { measureImage, measureImageByRange, measureImages, pickBestLine, pickFastestSource, type SpeedSample } from "./speed";
 import { chooseLine, fetchNetworkFingerprint, loadHostConfig, pickLiveLine, selectionFresh } from "./host";
 import { canTrust as canTrustHost, isCoolingDown as isHostCoolingDown, orderHosts, recordFailure as recordHostFailure, recordSuccess as recordHostSuccess } from "./hostHealth";
-import { getMemCache, invalidatePath, makeKey, setMemCache } from "./requestCache";
+import { getMemCache, getMemCacheMeta, getStaleMemCache, invalidatePath, makeKey, setMemCache, singleFlight } from "./requestCache";
+import { defaultEndpointRegistry } from "./net/endpoints";
+import { Router } from "./net/router";
+import { record as recordNetMetric } from "./net/metrics";
+import { lineProbeRounds, netPolicy } from "./net/profile";
 import { bookIdOf, mergeBookMeta, rememberSeries } from "./series";
 import { emit } from "./bus";
 import { sessionStore } from "./storage";
 import { registerDnsHosts } from "./dnsClean";
-import { fetchWithTimeout } from "./fetchTimeout";
+import { fetchTextWithTimeout, fetchWithTimeout } from "./fetchTimeout";
+import { dropUnpublished } from "./unpublished";
 import type {
   AlbumDetail,
   AlbumSummary,
@@ -46,6 +51,11 @@ export interface RequestOptions {
   noRelogin?: boolean;
   /** 仅对参数稳定、变化慢的只读接口启用（毫秒）；如 getCategories/getWeek/getHotTags */
   cacheTtlMs?: number;
+  /**
+   * 允许 SWR：缓存过期时先返回旧数据，后台静默刷新（只给排行/分类这类变化慢的数据用）。
+   * 默认关闭：详情/购买态这类"必须新鲜"的接口绝不能拿旧值糊弄。
+   */
+  swr?: boolean;
   /** 强制使用指定线路域名（解密失败自动换线 fallback 用） */
   host?: string;
   /**
@@ -61,7 +71,7 @@ export interface RequestOptions {
 }
 
 /** 请求失败原因分类。用属性标记而不是 Error 子类：`String(err)` 的文案必须保持不变（UI 直接展示它）。 */
-type JmErrorKind = "business" | "network" | "timeout" | "decrypt";
+type JmErrorKind = "business" | "network" | "timeout" | "decrypt" | "auth";
 type JmError = Error & { jmKind?: JmErrorKind };
 
 function markError(err: Error, kind: JmErrorKind): JmError {
@@ -71,6 +81,33 @@ function markError(err: Error, kind: JmErrorKind): JmError {
 
 function kindOf(err: unknown): JmErrorKind | undefined {
   return err instanceof Error ? (err as JmError).jmKind : undefined;
+}
+
+/** 单次网络尝试的结果（业务错误码也算「拿到了信封」，由上层判定；网络/解析失败才抛） */
+interface AttemptResult {
+  env: ApiEnvelope | null;
+  ts: string;
+  notModified: boolean;
+  etag: string;
+  lastModified: string;
+  ms: number;
+}
+
+/** 走到哪条线上、走的是主线路还是 hedge 备份 —— 指标与日志用 */
+type AttemptOutcome = AttemptResult & { host: string; via: "primary" | "hedge" };
+
+/**
+ * `business` 只代表"服务端明确拒绝（code !== 200）"，**不**代表凭据失效：
+ * 限流（"操作太频繁"）、维护页、风控提示全都是 business。
+ *
+ * 只有「明确说用户名/密码不对」的文案才说明"记住的密码没用了"。
+ * 不能把「账号」二字当凭据失效：账号待验证 / 被锁 / 被限流 的文案里也常带帐号/账号，
+ * 原实现只要命中就清密码并静默 10 分钟 —— 用户明明只是没验证邮箱，却被当成密码错。
+ */
+const WRONG_PASSWORD_HINT = /无效的用户名|用户名和\/或密码|用户名或密码|密码错误|密碼錯誤|incorrect password|wrong password|invalid (?:username|password|credentials?)/i;
+function isWrongPasswordError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return WRONG_PASSWORD_HINT.test(msg);
 }
 
 /** 服务端已经答复（`code !== 200`）——请求确实到达并被执行过，任何情况下都不得自动重发。 */
@@ -96,11 +133,21 @@ function jlogApi(...args: unknown[]): void {
 
 /** 图源预检的 HEAD 超时：只判"这个图床给不给这张图"，不需要等正文下完。放 4s 是因为
  *  它挡在首屏前面——超时就认为这个图床不可用，由镜像池兜底，不让用户干等。 */
-const SOURCE_HEAD_TIMEOUT_MS = 4000;
+/**
+ * 正文图床预检（HEAD）的超时。
+ *
+ * 🚨 必须**明显小于** `READ_PREFLIGHT_BUDGET_MS`。原来是 4000ms > 预算 1500ms，
+ * 于是"预算到点"成了常态而不是例外：HEAD 几乎总在开读之后才回来，
+ * 被 preflightGen 当陈旧数据丢掉 —— 每次进阅读器白花一次 HEAD，而且永远等不到预检结论。
+ * 现在 1200 < 1600：正常的图床（100~500ms 就回）能赶在预算内给出结论。
+ */
+const SOURCE_HEAD_TIMEOUT_MS = 1200;
 /** 镜像池实测取图的超时（只在当前图床不可用时才走到这里） */
 const SOURCE_PROBE_TIMEOUT_MS = 6000;
 /** 图床镜像池缓存时长：hosts 不会每秒变，进几次阅读器不该反复问 /setting */
 const HOST_POOL_TTL_MS = 10 * 60 * 1000;
+/** /setting 的内存短缓存（30s）：启动/换源/选优会重复调，这个网络上每次 ~1s */
+const SETTING_CACHE_TTL_MS = 30 * 1000;
 /**
  * 进阅读器时**允许预检占用多久**（超过就先用原始 URL 开读，让页级重试/自愈去兜底）。
  *
@@ -109,7 +156,8 @@ const HOST_POOL_TTL_MS = 10 * 60 * 1000;
  * 读者看到的就是"点了立即阅读，转圈十来秒才出第一页"。预检本来只是**画质/成功率**优化，
  * 不该让阅读等待：超时先开读，换源交给页级重试（`PAGE_FAIL_HEAL_MIN` 页失败会自动换源）。
  */
-const READ_PREFLIGHT_BUDGET_MS = 1500;
+/** 预检总预算：给上面的 HEAD 留出"失败也要来得及"的余量 */
+const READ_PREFLIGHT_BUDGET_MS = 1600;
 /** 正文预取的有效期（详情页预取 → 用户点进阅读器；超过这个时间就当没有，重新取） */
 const READ_PREFETCH_TTL_MS = 120_000;
 /** 同时保留几条预取（只有详情页一条，留点余量给"返回再进另一话"） */
@@ -188,8 +236,17 @@ export class JMClient {
   /** 连续网络层失败次数（业务错误码 / 服务端已答复不计） */
   private netFailStreak = 0;
   private lastHealAt = 0;
+  /** 端点健康表与路由：线路/图床共用同一张表（图床经 hostHealth 走 image 种类），hedge/熔断/指标都从这里来 */
+  private registry = defaultEndpointRegistry;
+  private router = new Router(defaultEndpointRegistry);
+  /** SWR 后台刷新的在途 key（同一 key 不重复触发） */
+  private swrInflight = new Set<string>();
+  /** hedge 连续胜出计数：备份线路连赢两次才切全局线路（单次胜出可能只是抖动） */
+  private hedgeWinStreak = 0;
   /** 图床镜像池缓存 + 上次预检选中的图床（下次预检优先试它） */
   private hostPool: { at: number; hosts: string[] } = { at: 0, hosts: [] };
+  /** /setting 短缓存：key = 图源 key（不同图源给的 img_host 不同） */
+  private settingCache = new Map<string, { at: number; cfg: SettingConfig }>();
   private preferredHost = "";
   private initPromise: Promise<string> | null = null;
   /**
@@ -198,8 +255,28 @@ export class JMClient {
    * 只保留最近几条（见 READ_PREFETCH_MAX）；被 `getRead` 消费后即删除，避免"读到旧图源"。
    */
   private readPrefetch = new Map<string, { at: number; promise: Promise<ReadPayload> }>();
-  /** relogin 单飞锁：并发 401 只触发一次登录 */
-  private reloginPromise: Promise<MemberInfo | null> | null = null;
+ /** relogin 单飞锁：并发 401 只触发一次登录 */
+ private reloginPromise: Promise<MemberInfo | null> | null = null;
+  /**
+   * 最近一次自动续期失败的原因（服务端文案/网络原因），随 jm:authExpired 一起播给 UI。
+   * 为什么需要：原来只播「登录已过期」，账号未验证/被限流/被封禁这些**服务端明确说了原因**的情况，
+   * 用户也只会看到一句过期，根本不知道自己该去验证邮箱还是等一会（2026-12-13 用户提问）。
+   */
+ private lastAuthFailureReason = "";
+  /**
+   * 最近一次自动续期失败的类别：business = 服务端明确拒绝（密码/账号状态），
+   * network/timeout = 网络问题。refreshSession 据此决定要不要把会话判死 ——
+   * 网络差不能把人踢下线，服务端明确拒绝才值得摆登录框。
+   */
+  private lastReloginFailureKind: JmErrorKind | "" = "";
+  /** 登出世代号：clearAuth/登出时递增，在途重登落盘前核对，防止「点了退出又被自动重登复活」 */
+  private authEpoch = 0;
+  /** 自动重登失败退避截止时刻：失败后窗口内直接判失败，不再每个 401 都重打一次登录 */
+  private reloginBackoffUntil = 0;
+  /** 图床候选池在途请求（单飞）：并发进阅读器不重复打 N×key 的 /setting */
+  private candidateHostsPromise: Promise<string[]> | null = null;
+  /** 阅读器预检代际：预算到点/新一次预检开始时递增，旧预检回来的结果不再改全局图源状态 */
+  private preflightGen = 0;
   /** 同秒 Token 签名 MD5 缓存 + 解密密钥记忆 */
   private md5Cache = new Map<string, string>();
   private decryptHitSecret: string | null = null;
@@ -225,6 +302,8 @@ export class JMClient {
   private async doInit(excludeLine: string): Promise<string> {
     const host = await loadHostConfig();
     this.hostConfig = host;
+    // 线路端点登记进健康表：hedge 选备份、熔断、指标都读这张表（图床由 hostHealth 走同一张表的 image 种类）
+    this.registry.seed(host.jm3_Server.map(([h]) => h), "api");
     // 桌面端：把官方线路域名注册进内置 DNS 清洗池（早于任何业务请求）
     registerDnsHosts(host.jm3_Server.map(([h]) => h));
     /**
@@ -322,6 +401,10 @@ export class JMClient {
    *  线路真的变坏时由劣化自愈强制重测兜底（noteLineFailure 传 force），不依赖这次后台探测。 */
   autoSelectBest(force = false): Promise<boolean> {
     if (!force && this.restoredBest && this.bestCacheFresh()) return Promise.resolve(true);
+    // force 手动测速必须真跑一遍：成功结果会驻留在 selecting 上（给非 force 的
+    // 重复调用当缓存用），不先清掉的话点「一键测速」就是假成功、零探测（2026-12-12 审查）；
+    // 正在跑（selectingBusy）时不清，复用在途那次即可。
+    if (force && !this.selectingBusy) this.selecting = null;
     if (!this.selecting) {
       this.selecting = this.runAutoSelect()
         .catch(() => false)
@@ -430,7 +513,9 @@ export class JMClient {
   private async measureLines(hosts: string[]): Promise<SpeedSample[]> {
     const times = new Map<string, number[]>();
     const cnHosts = new Set<string>();
-    for (let round = 0; round < LINE_PROBE_ROUNDS; round++) {
+    // 轮数按网络档位收缩（Wi-Fi 3 轮、4G/3G 2 轮、2G/省流 1 轮）：测速自己也是流量
+    const rounds = Math.max(1, Math.min(LINE_PROBE_ROUNDS, lineProbeRounds()));
+    for (let round = 0; round < rounds; round++) {
       // 同一轮内所有线路并发（串行会把"并发"的差别算进单线耗时）
       const one = await Promise.all(hosts.map(async (host) => ({ host, r: await this.probeLineOnce(host) })));
       for (const { host, r } of one) {
@@ -465,7 +550,7 @@ export class JMClient {
         API_PATHS.setting,
         { app_img_shunt: this.imageShunt, t: Math.floor(Date.now() / 1000) },
         // host 指定线路 → request() 的"解密失败换线"兜底不会介入，测到的就是这条线的时间
-        { host, retries: 1, timeoutMs: 8000, cacheTtlMs: 0 }
+        { host, retries: 0, timeoutMs: 4000, cacheTtlMs: 0 }
       );
       const cnBase = String(cfg?.cn_base_url || "").replace(/^https?:\/\//, "").replace(/\/+$/, "");
       return { ms: Math.round(nowMs() - t0), cn: cfg?.is_cn === 1 && cnBase === host };
@@ -486,8 +571,8 @@ export class JMClient {
     const probe = async (path: string) => Promise.all(usable.map(async (p) => {
       const url = "https://" + p.host + path + "?t=" + stamp;
       // 先 Range 探针（只拉一小段验真图，不必整图下回来）；判断不了（无 CORS 头）才回落 <img> 全量测
-      const ranged = await measureImageByRange(p.key, url, 6000, p.key);
-      return ranged ?? measureImage(p.key, url, 6000, p.key);
+      const ranged = await measureImageByRange(p.key, url, 4000, p.key);
+      return ranged ?? measureImage(p.key, url, 5000, p.key);
     })).then((list) => list.sort((a, b) => (a.ok === b.ok ? a.ms - b.ms : a.ok ? -1 : 1)));
     for (const path of PROBE_PHOTO_PATHS) {
       const samples = await probe(path);
@@ -513,14 +598,40 @@ export class JMClient {
     void this.autoSelectBest(true).catch(() => false); // 自愈：记忆再新鲜也不能挡住对已劣化线路的处置
   }
 
-  /** 探测指定图源 key 的图床地址（只读，不改变当前图源） */
+  /** 本会话内 key → 图床域名。autoSelectBest 一次冷启动可能跑 2~3 遍，每次都把 N 个 key 全问一遍是纯浪费 */
+  private shuntHostCache = new Map<string, string>();
+  /** `this.setting` 是哪一次 app_img_shunt 拿到的（用于"当前源直接取 img_host"那条短路） */
+  private settingForShunt = "";
+
+  /**
+   * 探测指定图源 key 的图床地址（只读，不改变当前图源）。
+   *
+   * ⚠️ 这是 **N+1 请求**：每个 key 一次 /setting。冷启动测速 4 个源 = 4 次额外业务请求，
+   * 全压在首屏路径上。所以加了两级短路：
+   *   ① 当前图源直接取 `setting.img_host` —— 它就在手边，不必再问一次；
+   *   ② 本会话内存表命中 —— 同一会话内图床域名不会变，别为第 2、3 次 autoSelectBest 重复付费。
+   * **跨会话持久缓存故意不做**：图床域名会轮换，把旧域名钉住一天会让活源被判死，
+   * 代价（选不到可用源）远大于收益（省几次请求）。
+   */
   async probeImageHost(key: string | number): Promise<string> {
+    const k = String(key);
+    if (this.settingForShunt === k) {
+      const cur = String(this.setting?.img_host || "");
+      if (cur) {
+        registerDnsHosts([cur]);
+        this.shuntHostCache.set(k, cur);
+        return cur;
+      }
+    }
+    const hit = this.shuntHostCache.get(k);
+    if (hit) return hit;
     const cfg = await this.request<SettingConfig>(API_PATHS.setting, {
-      app_img_shunt: String(key),
+      app_img_shunt: k,
       t: Math.floor(Date.now() / 1000)
     });
     const host = String(cfg?.img_host || "");
     registerDnsHosts([host]); // 桌面端：该图床域名注册进清洗池（探测即注册）
+    if (host) this.shuntHostCache.set(k, host);
     return host;
   }
 
@@ -594,9 +705,100 @@ export class JMClient {
     return this.reloginPromise;
   }
 
+  /**
+   * 会话已被服务端判死（401 且没有可用的续期路径）：标记 + 广播一次。
+   * 重复调用不会重复通知（并发的一串 401 只该弹一次提示）。
+   */
+ markSessionExpired(): void {
+    // 把「为什么被判死」一起播出去：调用方拿不到原因时是空串，UI 退回通用文案
+    const reason = this.lastAuthFailureReason;
+    this.lastAuthFailureReason = "";
+    if (sessionStore.authStale) {
+      // 已经处于「需重新登录」：原因有更新就再播一次（登录框里的说明跟着换），不重复标记
+      if (reason) emit("jm:authExpired", { reason });
+      return;
+    }
+    sessionStore.markAuthStale();
+    emit("jm:authExpired", { reason });
+  }
+
+  /**
+   * 服务端拒绝了本地凭据（401 续期失败 / 空体 403）：清掉失效 token，按游客重试。
+   *
+   * 为什么必须清：jm 对过期 Bearer 回 **403 空体**，而 App 只把"信封 code=401"当会话失效，
+   * 于是旧 token 一直带着，连公开接口（推荐/设置）都被拒 → 进来就是"网络连接失败"，
+   * 且不会自愈（2026-12-13 真机踩到）。清掉后公开接口立刻恢复，写操作则提示重新登录。
+   */
+  private dropInvalidSession(): void {
+    if (!sessionStore.token) return;
+    jlogApi("auth: 服务端拒绝凭据，清除本地会话后以游客身份重试");
+    // 403 空体没有任何服务端文案：兜底一个原因，别让 UI 只显示「登录已过期」
+    if (!this.lastAuthFailureReason) this.lastAuthFailureReason = "服务端拒绝了本地会话，需要重新登录";
+    sessionStore.clearSessionKeepAccount(); // 只清 token/会员资料，保留记住的账号，便于重新登录
+    this.markSessionExpired(); // 标记 + 广播：设置页直接把登录框摆出来
+  }
+
+  /**
+   * 主动续期（启动/回前台发现本地 token 已过期时用）。
+   * 走与 401 相同的单飞路径，避免和并发请求各触发一次登录；失败不抛。
+   * 返回是否真的换到了新会话。
+   */
+  async refreshSession(): Promise<boolean> {
+    if (!sessionStore.account) return false;
+    try {
+      const ok = Boolean(await this.autoRelogin());
+      if (ok) return true;
+      /**
+       * 换票失败：只有**服务端明确拒绝**（密码错/账号待验证/被限）才判会话死；
+       * 网络/超时保留 token —— 信号差时把人踢下线，等他回到有网的地方还得重登一次，
+       * 而且这次「登出」完全没有服务端依据。
+       */
+      if (this.lastReloginFailureKind === "business") this.dropInvalidSession();
+      return false;
+    } catch { return false; }
+  }
+
+  /** 清除「上次续期失败原因」（登录成功后调用，避免陈年旧原因泄漏到下一次提示） */
+  clearAuthFailureReason(): void {
+    this.lastAuthFailureReason = "";
+    this.lastReloginFailureKind = "";
+  }
+
+  /**
+   * 写操作（收藏/取消收藏）成功后让 `/album` 的 30s 只读缓存失效。
+   * 不做的话：重新进详情/书级补全会命中收藏**之前**的快照，红心回弹 ——
+   * 用户看到的就是「收藏只在本地生效」（与购买态那条是同一类问题，见 requestCache 的注释）。
+   */
+  invalidateAlbumCache(): void {
+    invalidatePath(API_PATHS.album);
+  }
+
+  /** 登出/清登录态时调用：让在途的自动重登作废（落盘前核对世代号），并清掉单飞。 */
+  bumpAuthEpoch(): void {
+    this.authEpoch += 1;
+    this.reloginPromise = null;
+    this.reloginBackoffUntil = 0;
+    this.clearAuthFailureReason(); // 登出后旧原因不能泄漏到下一次登录失效提示
+  }
+
+  /**
+   * 当前登录身份的作用域（缓存键用）：未登录为 "anon"，已登录为 token 的短哈希。
+   * 没有它时 A 账号看过的专辑（含 purchased 已购态）会以同一条目给 B/登出后的人看
+   * （2026-12-12 审查的跨账号串数据）；saveAuth/clearAuth 时 clearMemCache 再兜底层。
+   */
+  private authScope(): string {
+    const t = sessionStore.token;
+    return t ? "u" + md5Hex(t).slice(0, 8) : "anon";
+  }
+
   private async doAutoRelogin(): Promise<MemberInfo | null> {
     const account = sessionStore.account;
-    if (!account) return null;
+    // 密码为空 = 上一次已被服务端判无效（见下面的 credential 分支），没有可自动重试的凭据
+    if (!account || !account.password) return null;
+    // 退避窗口内不再重试：密码被改/被限时，每个顺序 401 都重打一次完整登录
+    // 会把账号打到限流锁定（2026-12-12 审查）；网络抖动则短窗后自愈。
+    if (Date.now() < this.reloginBackoffUntil) return null;
+    const epoch = this.authEpoch;
     try {
       const data = await this.request<MemberInfo & { jwttoken?: string }>(
         API_PATHS.login,
@@ -604,23 +806,161 @@ export class JMClient {
         // 登录是幂等的（重复登录只是再签发一次会话），允许重试：续期失败会让整个会话掉线
         { method: "POST", noAuth: true, noRelogin: true, idempotent: true }
       );
-      if (!data.jwttoken) return null;
-      sessionStore.saveAuth(data.jwttoken, data as MemberInfo);
+      if (!data.jwttoken) {
+        // 服务端回了 200 但没有 token（风控页/异常信封）：记原因并退避，别让每个 401 都再打一次登录
+        this.lastReloginFailureKind = "business";
+        this.lastAuthFailureReason = "登录响应异常：服务端没有签发新会话";
+        this.reloginBackoffUntil = Date.now() + 60 * 1000;
+        return null;
+      }
+     // 期间用户已登出（世代号变了）：作废这次重登，不许把登录态/记住密码写回来
+     if (epoch !== this.authEpoch) return null;
+      this.reloginBackoffUntil = 0;
+      this.lastReloginFailureKind = "";
+      this.lastAuthFailureReason = "";
+     sessionStore.saveAuth(data.jwttoken, data as MemberInfo);
       sessionStore.account = { username: account.username, password: account.password };
       return data as MemberInfo;
-    } catch {
+   } catch (err) {
+      const rawText = String(err instanceof Error ? err.message : err ?? "")
+        .replace(/^api error code=\d+\s*[：:]\s*/, "")
+        .replace(/^Error:\s*/, "")
+        .trim()
+        .slice(0, 80);
+      if (kindOf(err) === "business" && isWrongPasswordError(err)) {
+        // 服务端明确拒绝（密码错误/账号受限）：继续重试只会把账号打到锁定——
+        // 清掉记住的密码并长退避，用户重新登录时再写回。
+        // 只清密码、保留用户名：登录框要预填（原来是连账号一起清，导致「账号已预填」是假的）
+        sessionStore.account = { username: account.username, password: "" };
+        this.reloginBackoffUntil = Date.now() + 10 * 60 * 1000;
+        this.lastReloginFailureKind = "business";
+        this.lastAuthFailureReason = "记住的密码已失效" + (rawText ? "：" + rawText : "");
+      } else if (kindOf(err) === "business") {
+        /**
+         * ⚠️ 其余 business（限流 / 维护页 / 风控）**不是**"密码错"。
+         * 原实现一律按凭据失效处理 —— 清掉「记住密码」+ 全局静默退避 10 分钟：
+         * 服务端只是抖了一下，用户就被静默登出，而且这 10 分钟里收藏 / 评论 / 购买
+         * 全部静默失败（每个 401 都直接 return null），下次冷启动也不再自动登录。
+         * 按"瞬时拒绝"处理：保留 account，60s 后允许再试。
+        */
+       this.reloginBackoffUntil = Date.now() + 60 * 1000;
+        this.lastReloginFailureKind = "business";
+        this.lastAuthFailureReason = rawText || "服务端拒绝了自动续期";
+     } else {
+       // 网络/超时类：短窗退避后允许再试（换线/恢复网络后自愈）
+       this.reloginBackoffUntil = Date.now() + 60 * 1000;
+        this.lastReloginFailureKind = kindOf(err) === "timeout" ? "timeout" : "network";
+        this.lastAuthFailureReason = "网络异常，自动续期失败";
+     }
       // 重登失败不清理本地会话：保留旧 token，等待用户手动刷新，避免无故登出
       return null;
     }
   }
 
-  async request<T>(apiPath: string, params?: Query, options: RequestOptions = {}): Promise<T> {
+  request<T>(apiPath: string, params?: Query, options: RequestOptions = {}): Promise<T> {
+    // 同 key 并发 GET 合流（single-flight）：详情页 + 预取 + 多组件同时挂载时只打一次。
+    // POST 不参与：写接口的并发语义不同（收藏 / 购买 / 评论），禁止合流。
+    const method = options.method || "GET";
+    const idempotent = options.idempotent ?? method === "GET";
+    if (NET_SINGLE_FLIGHT_ENABLED && method === "GET" && idempotent) {
+      const key = "sf::" + this.authScope() + "::" + makeKey(apiPath, this.cleanQuery(params) as Record<string, unknown>)
+        + "|h=" + (options.host || "") + "|t=" + (options.cacheTtlMs || 0) + "|a=" + (options.noAuth ? 1 : 0);
+      return singleFlight(key, () => this.requestInner<T>(apiPath, params, options));
+    }
+    return this.requestInner<T>(apiPath, params, options);
+  }
+
+  /**
+   * 单次网络尝试（一个 host 一次往返）。
+   *
+   * 把「建 URL / 签名 / 发请求 / 解析信封」收成原子操作，是 hedge 的前提：
+   * 路由层可以拿同一个函数分别打主线路与备份线路。业务错误码（code!==200）**不抛** ——
+   * 它证明「这条线是活的」，交给上层判定；网络/超时/解析失败才抛（由健康表记失败）。
+   */
+  private async attemptOnce(
+    host: string,
+    apiPath: string,
+    query: Query,
+    rawParams: Query | undefined,
+    method: "GET" | "POST",
+    options: RequestOptions,
+    timeoutMs: number,
+    ifNoneMatch: string
+  ): Promise<AttemptResult> {
+    const startedAt = nowMs();
+    const ts = String(Math.floor(Date.now() / 1000));
+    const base = host ? "https://" + host + "/" : this.apiBase;
+    const url = new URL(apiPath, base);
+    const headers = this.buildHeaders(ts, Boolean(options.noAuth));
+    if (ifNoneMatch) headers["If-None-Match"] = ifNoneMatch;
+
+    let body: BodyInit | null = null;
+    if (method === "GET") {
+      for (const [k, v] of Object.entries(query)) url.searchParams.set(k, String(v));
+    } else if (options.json) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(rawParams || {});
+    } else {
+      const form = new FormData();
+      for (const [k, v] of Object.entries(rawParams || {})) {
+        if (v !== null && v !== undefined) form.append(k, String(v));
+      }
+      body = form;
+    }
+
+    // credentials 始终 include：登录响应也可能 Set-Cookie（如 PHPSESSID），
+    // 登录/重登的 noAuth 不再 omit，避免丢失服务端会话 Cookie。
+    // 超时走 fetchTextWithTimeout：预算覆盖响应头**与正文读取**两段
+    // （涓流正文不再无限挂死）；老内核没有 AbortController 时自动退化为 Promise.race。
+    const resp = await fetchTextWithTimeout(url.toString(), {
+      method,
+      headers,
+      body,
+      credentials: "include",
+      referrerPolicy: "no-referrer"
+    }, timeoutMs);
+    const ms = Math.round(nowMs() - startedAt);
+    const etag = String(resp.headers && typeof resp.headers.get === "function" ? resp.headers.get("etag") || "" : "");
+    const lastModified = String(resp.headers && typeof resp.headers.get === "function" ? resp.headers.get("last-modified") || "" : "");
+    // 条件请求命中：内容没变，304 没有正文，上层直接复用旧数据
+    if (resp.status === 304) return { env: null, ts, notModified: true, etag, lastModified, ms };
+
+    let env: ApiEnvelope;
+    try {
+      env = JSON.parse(resp.text) as ApiEnvelope;
+    } catch {
+      // 响应非 JSON（HTML 错误页 / 502 网关 / CORS 拒绝等）：
+      // 5xx 是「这条线/网关死了」的证据，必须打 network 标记走重试+换线+自愈，
+      // 否则死线路整会话粘滞（2026-12-12 审查）。非幂等 POST 仍由下方
+      // `if (!idempotent) break` 先行拦截，不会因这个标记被重发。
+      const status = resp.status;
+      const msg = "api parse failed: host=" + host + " status=" + status + " body=" + (resp.text.slice(0, 80) || "(empty)");
+      // 403 空体 = 服务端拒了这次凭据/请求（jm 对失效 Bearer 就回这个，不带 JSON 信封）：
+      // 标记成 auth，让上层做"清会话 + 游客重试"的自愈，而不是让整个 App 一直显示网络失败。
+      if (status === 403) throw markError(new Error(msg), "auth");
+      throw status >= 500 ? markError(new Error(msg), "network") : new Error(msg);
+    }
+    return { env, ts, notModified: false, etag, lastModified, ms };
+  }
+
+  /** SWR 后台静默刷新：失败不打扰用户（旧数据已上屏），同一 key 不重复触发 */
+  private revalidateInBackground<T>(apiPath: string, params: Query | undefined, options: RequestOptions): void {
+    const key = "swr::" + this.authScope() + "::" + makeKey(apiPath, this.cleanQuery(params) as Record<string, unknown>);
+    if (this.swrInflight.has(key)) return;
+    this.swrInflight.add(key);
+    void this.requestInner<T>(apiPath, params, { ...options, swr: false })
+      .catch(() => { /* 静默：旧数据已经在屏幕上 */ })
+      .finally(() => { this.swrInflight.delete(key); });
+  }
+
+  private async requestInner<T>(apiPath: string, params?: Query, options: RequestOptions = {}): Promise<T> {
     if (!this.apiBase) throw new Error("API base 未初始化，请先调用 init()");
     const method = options.method || "GET";
     /** 幂等请求才允许自动重发；非幂等（默认所有非 GET）只发一次 */
     const idempotent = options.idempotent ?? method === "GET";
     const maxAttempts = Math.max(1, options.retries ?? (idempotent ? 3 : 1));
-    const timeoutMs = options.timeoutMs ?? 15000;
+    // 弱网（2g/3g/省流）下把超时放宽一点：慢网超时多半是"真的在慢慢传"，不是线路坏
+    const timeoutMs = Math.round((options.timeoutMs ?? 15000) * netPolicy().apiTimeoutScale);
     const cacheTtl = method === "GET" ? options.cacheTtlMs || 0 : 0;
     let lastErr: unknown = null;
     /** 最后一次失败的类别（循环外做线路级 fallback 时要用：network/timeout 才换线路） */
@@ -628,75 +968,142 @@ export class JMClient {
     /** 401 续期后的重发次数：它是「换张证再试一次」，不消耗网络重试预算（否则预算=1 时会空手退出） */
     let authReplayLeft = 1;
 
-    // 内存缓存命中（只读、参数稳定的接口）
-    if (cacheTtl > 0) {
-      const q = this.cleanQuery(params);
-      const key = makeKey(apiPath, q as Record<string, unknown>);
-      const hit = getMemCache<T>(key);
+    // 内存缓存命中（只读、参数稳定的接口）；键必须带身份作用域，
+    // 否则上个账号的 purchased 等登录态相关字段会串给下个账号（见 authScope）。
+    const scope = this.authScope();
+    const query = this.cleanQuery(params);
+    const cacheKey = cacheTtl > 0 ? scope + "::" + makeKey(apiPath, query as Record<string, unknown>) : "";
+    /** 过期但可复用的旧数据（ETag/304 命中时直接返回它） */
+    let stale: { data: T } | null = null;
+    /** 本次请求是否带 If-None-Match（有旧数据 + 有 ETag 才带） */
+    let ifNoneMatch = "";
+    if (cacheKey) {
+      const hit = getMemCache<T>(cacheKey);
       if (hit !== null) return hit;
+      const staleEntry = getStaleMemCache<T>(cacheKey);
+      if (staleEntry) {
+        // SWR：先给旧数据，后台静默刷新（调用方显式 opt-in；详情/购买态永远不开）
+        if (NET_SWR_ENABLED && options.swr && !options.host) {
+          this.revalidateInBackground<T>(apiPath, params, options);
+          return staleEntry.data;
+        }
+        // 条件请求：只有带 ETag 才有意义；没有就整份重取（与改造前一致）
+        if (NET_ETAG_ENABLED && method === "GET" && !options.host) {
+          const meta = getMemCacheMeta(cacheKey);
+          if (meta && meta.etag) {
+            ifNoneMatch = meta.etag;
+            stale = { data: staleEntry.data };
+          }
+        }
+      }
     }
 
     const baseUrl = options.host ? "https://" + options.host + "/" : this.apiBase;
-    // attempt 只在「真正再赌一次网络」时自增（见下方 catch）；401 续期后的重发不占预算
+    /** 403 自愈后：本轮请求改用游客身份（不再带 Authorization/Cookie） */
+    let dropAuth = false;
     for (let attempt = 0; attempt < maxAttempts;) {
-      const ts = String(Math.floor(Date.now() / 1000));
-      const url = new URL(apiPath, baseUrl);
-      const headers = this.buildHeaders(ts, Boolean(options.noAuth));
-      let body: BodyInit | null = null;
-
-      if (method === "GET") {
-        const q = this.cleanQuery(params);
-        for (const [k, v] of Object.entries(q)) url.searchParams.set(k, String(v));
-      } else if (options.json) {
-        headers["Content-Type"] = "application/json";
-        body = JSON.stringify(params || {});
-      } else {
-        const form = new FormData();
-        for (const [k, v] of Object.entries(params || {})) {
-          if (v !== null && v !== undefined) form.append(k, String(v));
-        }
-        body = form;
-      }
-
+      const attemptOptions: RequestOptions = dropAuth ? { ...options, noAuth: true } : options;
       try {
-        // credentials 始终 include：登录响应也可能 Set-Cookie（如 PHPSESSID），
-        // 登录/重登的 noAuth 不再 omit，避免丢失服务端会话 Cookie。
-        // 超时走 fetchWithTimeout：老内核没有 AbortController 时自动退化为 Promise.race。
-        const resp = await fetchWithTimeout(url.toString(), {
-          method,
-          headers,
-          body,
-          credentials: "include",
-          referrerPolicy: "no-referrer"
-        }, timeoutMs);
-        const text = await resp.text();
-        let env: ApiEnvelope;
-        try {
-          env = JSON.parse(text) as ApiEnvelope;
-        } catch {
-          // 响应非 JSON（HTML 错误页 / 502 网关 / CORS 拒绝等）
-          const status = resp.status;
-          throw new Error("api parse failed: status=" + status + " body=" + (text.slice(0, 80) || "(empty)"));
+        const baseHost = hostOf(baseUrl);
+        /**
+         * hedge 的启用条件（缺一不可）：
+         *   · 幂等 GET（POST 绝不并发备份，避免重复下单 / 重复收藏）；
+         *   · 不是 fallback 递归（options.host 已指定）；
+         *   · 线路表里确实还有另一条线（否则没有备份可发）；
+         *   · 只在第一次尝试时 hedge：重试阶段再 hedge 就变成 2×N 请求风暴。
+         */
+        const lines = this.hostConfig ? this.hostConfig.jm3_Server.map(([h]) => h).filter(Boolean) : [];
+        const backupHost = attempt === 0 && NET_HEDGE_ENABLED && idempotent && method === "GET" && !options.host && lines.length > 1
+          ? this.router.pickBackup("api", [baseHost])
+          : null;
+
+        let used: AttemptOutcome;
+        if (backupHost) {
+          const hedged = await this.router.runWithHedge(
+            (h) => this.attemptOnce(h, apiPath, query, params, method, attemptOptions, timeoutMs, ifNoneMatch),
+            {
+              kind: "api",
+              hosts: lines,
+              primary: baseHost,
+              backup: backupHost,
+              hedgeDelayMs: Math.max(NET_HEDGE_MIN_MS, this.router.hedgeDelayMs(baseHost, "api"))
+            }
+          );
+          used = { ...hedged.result, host: hedged.host, via: hedged.via };
+          if (hedged.via === "hedge") {
+            this.hedgeWinStreak += 1;
+            jlogApi("hedge: " + baseHost + " 未按时回包，由 " + hedged.host + " 顶替");
+            // 连赢两次才切全局线路：单次胜出可能只是抖动，切来切去反而更慢
+            if (this.hedgeWinStreak >= 2) {
+              this.hedgeWinStreak = 0;
+              this.selectLine("https://" + hedged.host + "/");
+            }
+          } else {
+            this.hedgeWinStreak = 0;
+          }
+        } else {
+          const one = await this.attemptOnce(baseHost, apiPath, query, params, method, attemptOptions, timeoutMs, ifNoneMatch);
+          used = { ...one, host: baseHost, via: "primary" };
+          // 非 hedge 路径也要喂健康表：p90/评分从这里积累，hedge 延迟才能自适应
+          this.router.markSuccess(baseHost, "api", one.ms);
         }
+        recordNetMetric({ ts: Date.now(), kind: "api", host: used.host, ok: true, ms: used.ms, via: used.via });
+        // 真机排障：慢请求落 logcat（adb logcat -s Capacitor/Console | findstr jmd）
+        if (used.ms >= 600) jlogApi("api slow " + apiPath + " host=" + used.host + " via=" + used.via + " " + used.ms + "ms");
+
+        // 304：内容没变，复用旧数据并把 TTL 续上（必须显式回传 ETag，否则下次又会整份重下）
+        if (used.notModified) {
+          if (stale && cacheKey) {
+            setMemCache(cacheKey, stale.data, cacheTtl, ifNoneMatch ? { etag: ifNoneMatch } : undefined);
+            this.netFailStreak = 0;
+            return stale.data;
+          }
+          // 没有旧数据可复用（罕见竞态）：清掉条件头，按普通请求重来
+          ifNoneMatch = "";
+          throw markError(new Error("[network] 304 without cached body"), "network");
+        }
+
+        const env = used.env;
+        if (!env) throw markError(new Error("api parse failed: empty envelope"), "network");
         if (env.code !== 200) {
+          // 真机排障：登录被拒时把服务端 code/文案打进 logcat（WebView console → adb logcat），
+          // 这样用户说「登不上」时有证据区分「凭据错 / 限流 / 接口变更」，而不是只剩感受。
+          if (apiPath === API_PATHS.login) jlogApi("login rejected code=" + env.code + " msg=" + String(env.errorMsg || env.msg || "").slice(0, 80));
           // 自动续期：仅业务请求（非 noAuth/noRelogin）触发一次，且**不消耗网络重试预算**
           if (authReplayLeft > 0 && !options.noAuth && !options.noRelogin && env.code === 401) {
             const rel = await this.autoRelogin();
             if (rel) { authReplayLeft -= 1; continue; } // 用新 token 重发，attempt 不变
           }
+          /**
+           * 401 且续期没成功（没记住账号 / 重登被拒）= 会话已经死了。
+           * 标记 + 广播一次：设置页据此直接摆出「请重新登录」，
+           * 而不是让用户对着「收藏操作失败，请重试」去猜。
+           */
+          if (env.code === 401 && !options.noAuth && !options.noRelogin) this.dropInvalidSession();
           throw businessError(env);
         }
-        const result = this.decryptPayload<T>(ts, apiPath, env);
+        const result = this.decryptPayload<T>(used.ts, apiPath, env);
         // 任意一话的 /album 都带回整本书的 series[]：顺手种入「话 → 书」映射（足迹/缓存合并用）
         if (apiPath === API_PATHS.album && result && typeof result === "object" && !Array.isArray(result) && "id" in (result as object)) {
           rememberSeries(result as unknown as AlbumDetail);
         }
-        if (cacheTtl > 0) {
-          const q = this.cleanQuery(params);
-          setMemCache(makeKey(apiPath, q as Record<string, unknown>), result, cacheTtl);
+        if (cacheTtl > 0 && cacheKey) {
+          // 只有服务端真的给了协商头才落 meta；否则覆盖会清掉旧的 ETag（net-cache 的约定）
+          const meta = used.etag || used.lastModified
+            ? { etag: used.etag || undefined, lastModified: used.lastModified || undefined }
+            : undefined;
+          setMemCache(cacheKey, result, cacheTtl, meta);
         }
         // 这一次请求走通了当前线路：清掉劣化计数（连续失败要求是"连着的"）
         this.netFailStreak = 0;
+        /**
+         * 鉴权请求成功 = 会话其实还活着：把之前那次「已失效」判定作废。
+         * 典型误判来源是某条线路回了个假 401；不清的话设置页会一直摆着登录框。
+         */
+        if (sessionStore.authStale && !options.noAuth && sessionStore.token) {
+          sessionStore.clearAuthStale();
+          emit("jm:authChanged");
+        }
         return result;
       } catch (caught) {
         // 网络错误打上 [network] 标记（区别于业务 api error），便于 UI 提示「检查网络或线路」。
@@ -710,9 +1117,38 @@ export class JMClient {
         lastErr = err;
         const kind = kindOf(err);
         lastKind = kind;
+        // 真机排障：失败的接口/原因落 logcat（成功侧在下面 api slow 里）
+        if (this.probing === 0 && !options.host) {
+          jlogApi("api fail " + apiPath + " kind=" + (kind || "unknown") + " " + String(err).slice(0, 140));
+        }
+        // 只有网络层失败才进指标（业务错误码是「服务端答复了」，不是线路坏）
+        if (kind === "network" || kind === "timeout") {
+          const badHost = hostOf(baseUrl);
+          recordNetMetric({ ts: Date.now(), kind: "api", host: badHost, ok: false, ms: 0, err: String(err).slice(0, 100) });
+          this.router.markFailure(badHost, "api", String(err).slice(0, 120));
+        }
         // 线路劣化自愈：连续多次**网络层**失败（不是业务错误码）说明当前线路节点在抽风，
         // 后台重测一次换线。测速/探测自身的失败不算（options.host 或 probing>0），否则会自激。
         if (this.probing === 0 && !options.host && (kind === "network" || kind === "timeout")) this.noteLineFailure();
+       /**
+        * 凭据被拒（空体 403）：清掉失效会话，用**游客身份**重发一次。
+        * 只对幂等 GET 做（写操作不能换成"未登录"再重放，语义会变）；
+        * 不消耗 attempt 预算，因此不会变成三次重复。
+        */
+       if (kind === "auth" && idempotent && !options.noAuth && !dropAuth && authReplayLeft > 0 && Boolean(sessionStore.token)) {
+         authReplayLeft -= 1;
+          /**
+           * 先试「换票」：jm 对失效 Bearer 回空体 403，但**同样回 403 的还可能是**
+           * 账号状态（未验证 / 被限）或 WAF —— 直接清会话会把「其实还能换票」的会话判死，
+           * 用户还只会看到一句无原因的「登录已过期」（2026-12-13 追问时发现的逻辑漏洞）。
+           * 换票成功就带新票重发；失败才降级游客，并把失败原因广播给 UI。
+           */
+          const refreshed = await this.autoRelogin();
+          if (refreshed) continue;
+          dropAuth = true;
+          this.dropInvalidSession();
+          continue;
+        }
         // 解密失败说明命中异常节点：跳出本线重试循环，交给线路级 fallback
         if (kind === "decrypt") break;
         // 服务端已经答复过（业务错误码）：请求确实被执行了，绝不重发
@@ -727,12 +1163,16 @@ export class JMClient {
         await new Promise((r) => setTimeout(r, delay));
       }
     }
-    // 线路级 fallback：当前线路节点异常时依次尝试其它官方线路
-    if (!options.host && this.hostConfig && lastErr instanceof Error && lastErr.message === "api decrypt failed") {
+    // 线路级 fallback：当前线路节点异常时依次尝试其它官方线路。
+    // **只对幂等请求**开（2026-12-12 审查）：200 信封已到达 = 服务端已执行过，
+    // 解不开只是响应侧问题；对购买/收藏 toggle/评论等非幂等 POST 逐线重发
+    // 等于重复扣币/重复提交（toggle 还会被翻回去）。非幂等时把解密失败如实抛给用户。
+    if (idempotent && !options.host && this.hostConfig && lastErr instanceof Error && lastErr.message === "api decrypt failed") {
+      const deadHost = hostOf(this.apiBase);
       for (const [altHost] of this.hostConfig.jm3_Server) {
-        if (altHost === options.host || !altHost) continue;
+        if (!altHost || altHost === deadHost) continue; // 当前死线本身不重复打
         try {
-          return await this.request<T>(apiPath, params, { ...options, host: altHost, retries: 1, cacheTtlMs: 0 });
+          return await this.requestInner<T>(apiPath, params, { ...options, host: altHost, retries: 1, cacheTtlMs: 0 });
         } catch { /* 下一线路 */ }
       }
     }
@@ -753,19 +1193,36 @@ export class JMClient {
       const live = await pickLiveLine(alts);
       if (live) {
         jlogApi("线路失效（" + lastKind + "）：改走 " + live + " 重试 " + apiPath);
+        // 先用真实业务请求验（递归成功）再切全局线路：pickLiveLine 只证明
+        // 「有 HTTP 响应」（ captive portal 的 200、WAF 的 403 也算赢），在验证前
+        // selectLine 会把整个会话钉到一条业务不通的新线上等 5 分钟劣化冷却（2026-12-12 审查）。
+        const result = await this.requestInner<T>(apiPath, params, { ...options, host: live, retries: 1, cacheTtlMs: 0 });
         this.selectLine("https://" + live + "/");
-        return await this.request<T>(apiPath, params, { ...options, host: live, retries: 1, cacheTtlMs: 0 });
+        return result;
       }
     }
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
   }
 
   async getSetting(): Promise<SettingConfig> {
+    /**
+     * 短缓存（30s，按图源 key 区分）：getSetting 在启动/换源/选优里会被调好几次，
+     * 这个网络上每次 ~1s —— 缓存把重复请求直接省掉；图源切换时 key 变了自然重新取。
+     */
+    const cached = this.settingCache.get(this.imageShunt);
+    if (cached && Date.now() - cached.at < SETTING_CACHE_TTL_MS) {
+      this.setting = cached.cfg;
+      this.settingForShunt = String(this.imageShunt);
+      return cached.cfg;
+    }
     const cfg = await this.request<SettingConfig>(API_PATHS.setting, {
       app_img_shunt: this.imageShunt,
       t: Math.floor(Date.now() / 1000)
     });
     this.setting = cfg;
+    this.settingCache.set(this.imageShunt, { at: Date.now(), cfg });
+    // 记下"这份 setting 是按哪个图源要的"：probeImageHost 的短路①②都靠它判断能不能直接用
+    this.settingForShunt = String(this.imageShunt);
     // 桌面端：当前图床域名注册进清洗池（封面/正文镜像请求随之受益）
     registerDnsHosts([cfg.img_host as string | undefined]);
     // 图床配置就绪通知：封面等依赖 img_host 的渲染可据此刷新
@@ -788,18 +1245,21 @@ export class JMClient {
   }
 
   getLatest(): Promise<AlbumSummary[]> {
-    return this.request<AlbumSummary[]>(API_PATHS.latest, {});
+    // 服务端会把「未发布占位」混进第一页（name 是上传者名、image 空、update_at=0，
+    // 实测 /album 与 /comic_read 都回空 data）。见 core/unpublished.ts。
+    return this.request<AlbumSummary[]>(API_PATHS.latest, {}).then(dropUnpublished);
   }
 
   /** order：列表排序（o 参数），实测 "" 最新 / mv 最多点击 / mp 最多图片 / tf 最多爱心 均有效 */
-  search(query: string, page = 1, mainTag = 0, searchType = "site", order = ""): Promise<SearchResult> {
-    return this.request<SearchResult>(API_PATHS.search, {
+  async search(query: string, page = 1, mainTag = 0, searchType = "site", order = ""): Promise<SearchResult> {
+    const r = await this.request<SearchResult>(API_PATHS.search, {
       search_query: query,
       page,
       main_tag: mainTag,
       search_type: searchType,
       o: order
     });
+    return { ...r, content: dropUnpublished(r.content) };
   }
 
   getHotTags(): Promise<string[]> {
@@ -809,7 +1269,18 @@ export class JMClient {
 
   getAlbum(id: number | string): Promise<AlbumDetail> {
     // 短期内存缓存（30s）：同漫画反复进出详情页无需重复请求
-    return this.request<AlbumDetail>(API_PATHS.album, { id }, { cacheTtlMs: 30_000 });
+    return this.request<AlbumDetail>(API_PATHS.album, { id }, { cacheTtlMs: 30_000 }).then((d) => {
+      /**
+       * 服务端对"未发布 / 已下架"的 id 回 **`{code:200, data: []}`**（2026-12-12 实测，id=1497970）。
+       * 不拦的话，空数组会一路当成详情对象流进 UI：`{...[]}` 变成 `{}`，所有字段为空，
+       * `resolveReadTarget` 因为 id 缺失直接返回 null —— 表现正是"点开一片空、点立即阅读毫无反应"。
+       */
+      if (!d || typeof d !== "object" || Array.isArray(d) || (d as { id?: unknown }).id === undefined) {
+        invalidatePath(API_PATHS.album); // 坏值已经进了 30s 内存缓存：清掉，别让它继续被复用
+        throw markError(new Error("这本书尚未发布或已下架"), "business");
+      }
+      return d;
+    });
   }
 
   /**
@@ -877,15 +1348,17 @@ export class JMClient {
     this.readPrefetch.set(key, { at: Date.now(), promise });
   }
 
-  /** 预取键必须带图源：换源后页 URL 整体不同，串用等于"切了源没生效" */
+  /** 预取键必须带图源：换源后页 URL 整体不同，串用等于"切了源没生效"；
+   *  还必须带身份作用域：上个账号的付费解锁页预取不能给下个账号用（2026-12-12 审查） */
   private readCacheKey(id: number | string): string {
-    return String(id) + "@" + String(this.imageShunt) + (this.express ? "E" : "");
+    return this.authScope() + "::" + String(id) + "@" + String(this.imageShunt) + (this.express ? "E" : "");
   }
 
   private async loadRead(id: number | string, opts: { preflight?: boolean }): Promise<ReadPayload> {
     const r = await this.fetchRead(id);
     if (opts.preflight === false) return r;
-    const pre = this.ensureReadableSource(r).catch(() => null);
+    const gen = ++this.preflightGen;
+    const pre = this.ensureReadableSource(r, gen).catch(() => null);
     // 预检只给有限预算：超时先开读（页级重试 + 自动换源会兜住不可用的图床）
     let timer = 0;
     const budget = new Promise<null>((resolve) => {
@@ -893,6 +1366,9 @@ export class JMClient {
     });
     try {
       const swapped = await Promise.race([pre, budget]);
+      // 预算到点（swapped 为空）：递增代际，后台预检回来后不再改 preferredHost 等全局状态，
+      // 只把结果当情报丢弃——否则迟到的换源会和正文加载抢带宽并突然改掉图源（2026-12-12 审查）。
+      if (!swapped) this.preflightGen += 1;
       return swapped || r;
     } finally {
       clearTimeout(timer);
@@ -940,7 +1416,11 @@ export class JMClient {
    * 有 10 分钟缓存）+ N 次真实取图（并发）。且被选中的那张正是第 1 页，URL 完全相同 → 命中缓存不白下。
    * 找不到可用图床就原样返回 null，交给页级重试与阅读器自愈兜底。
    */
-  private async ensureReadableSource(r: ReadPayload): Promise<ReadPayload | null> {
+  private async ensureReadableSource(r: ReadPayload, gen = 0): Promise<ReadPayload | null> {
+    // 预检代际：预算到点后旧预检不再写全局状态（preferredHost 等），只丢弃结果。
+    // 网络请求本身无法在此层取消（probeImageHost/measureImages 各有预算自收尾），
+    // 但落盘副作用到此为止，不会和正文加载抢着改图源。
+    const stale = () => gen !== 0 && gen !== this.preflightGen;
     const first = (r?.images || []).find((p) => /^https?:\/\//i.test(String(p?.image || "")));
     const pageUrl = String(first?.image || "");
     if (!pageUrl) return null;
@@ -959,6 +1439,7 @@ export class JMClient {
       // ③ 正常预检：HEAD 一次，成败与耗时都记账
       const startedAt = Date.now();
       const ok = await this.headOk(pageUrl, SOURCE_HEAD_TIMEOUT_MS);
+      if (stale()) return null;
       if (ok) {
         recordHostSuccess(curHost, Date.now() - startedAt);
         this.preferredHost = curHost;
@@ -973,9 +1454,12 @@ export class JMClient {
     const tried = this.preferredHost && this.preferredHost !== curHost && !isHostCoolingDown(this.preferredHost)
       ? await this.probeMirrorHosts(path, [this.preferredHost])
       : [];
+    if (stale()) return null;
     // 候选按健康分排序（好的先测），冷却中的直接不进队列
     const candidates = orderHosts(await this.candidateHosts()).filter((h) => !isHostCoolingDown(h) && h !== curHost);
+    if (stale()) return null;
     const samples = tried.some((s) => s.ok) ? tried : await this.probeMirrorHosts(path, candidates);
+    if (stale()) return null;
     const ok = samples.filter((s) => s.ok && String(s.tag) !== curHost);
     if (ok.length === 0) {
       jlogApi("preflight: 镜像池里也没有可用图床，交给页级重试");
@@ -1019,11 +1503,18 @@ export class JMClient {
     });
   }
 
-  /** 图床镜像池：/setting?app_img_shunt=k 的 img_host 去重（10 分钟缓存，别每次进阅读器都问一遍） */
-  private async candidateHosts(): Promise<string[]> {
+  /** 图床镜像池：/setting?app_img_shunt=k 的 img_host 去重（10 分钟缓存，别每次进阅读器都问一遍）；
+   *  在途单飞：并发多话进阅读器共用同一次探测，不重复打 N×key 的 /setting（2026-12-12 审查） */
+  private candidateHosts(): Promise<string[]> {
     if (Date.now() - this.hostPool.at < HOST_POOL_TTL_MS && this.hostPool.hosts.length > 0) {
-      return this.hostPool.hosts;
+      return Promise.resolve(this.hostPool.hosts);
     }
+    if (this.candidateHostsPromise) return this.candidateHostsPromise;
+    this.candidateHostsPromise = this.loadCandidateHosts().finally(() => { this.candidateHostsPromise = null; });
+    return this.candidateHostsPromise;
+  }
+
+  private async loadCandidateHosts(): Promise<string[]> {
     const keys: string[] = ["0"];
     for (const s of this.setting?.app_shunts || []) {
       const k = String(s.key ?? "");
@@ -1059,8 +1550,19 @@ export class JMClient {
     return this.postForm<FavoriteToggleResult>(API_PATHS.favorite, { aid: id });
   }
 
-  getFavorites(): Promise<FavoritePayload> {
-    return this.request<FavoritePayload>(API_PATHS.favorite, {});
+  /**
+   * 收藏列表（分页 + 文件夹）。
+   *
+   * ⚠️ 官方 `GET /favorite` **一次只回一页**（PAGE_SIZE_FAVORITE = 20；响应里 `count` 是本页
+   * 条数、`total` 是总数），并接受 `page` / `folder_id` / `o` 三个参数。旧实现只发 `{}`，
+   * 服务端按 page=1 回话 —— 2000+ 收藏的账号在 App 里**永远只看得到最近 20 本**，
+   * 其余全在 2..N 页（2026-12-13 真机反馈“只能看到本机收藏”的根因）。
+   *
+   * · `folderId=0` = 默认收藏夹（官方不把 0 当真实文件夹）；
+   * · `o=mr` = 按收藏时间倒序（与官方 App 默认一致，翻页顺序才稳定）。
+   */
+  getFavorites(page = 1, folderId: string | number = "0"): Promise<FavoritePayload> {
+    return this.request<FavoritePayload>(API_PATHS.favorite, { page, folder_id: folderId, o: "mr" });
   }
 
   getWatchHistory(): Promise<WatchHistoryPayload> {
@@ -1095,19 +1597,21 @@ export class JMClient {
   // ---- 发现模块：首页推荐 / 分类 / 周榜 ----
   getRandomRecommend(): Promise<AlbumSummary[]> {
     // 首页首屏请求：短超时快失败，断网时能及时给出可交互的错误提示
-    return this.request<AlbumSummary[]>(API_PATHS.randomRecommend, {}, { timeoutMs: 8000, retries: 2 });
+    return this.request<AlbumSummary[]>(API_PATHS.randomRecommend, {}, { timeoutMs: 8000, retries: 2 })
+      .then(dropUnpublished);
   }
 
   getCategories(): Promise<CategoriesPayload> {
-    return this.request<CategoriesPayload>(API_PATHS.categories, {}, { cacheTtlMs: 30 * 60 * 1000 });
+    return this.request<CategoriesPayload>(API_PATHS.categories, {}, { cacheTtlMs: 30 * 60 * 1000, swr: true });
   }
 
-  getCategoryAlbums(category: number | string, page = 1, order = ""): Promise<SearchResult> {
-    return this.request<SearchResult>(API_PATHS.categoriesFilter, { c: category, page, o: order });
+  async getCategoryAlbums(category: number | string, page = 1, order = ""): Promise<SearchResult> {
+    const r = await this.request<SearchResult>(API_PATHS.categoriesFilter, { c: category, page, o: order });
+    return { ...r, content: dropUnpublished(r.content) };
   }
 
   getWeek(): Promise<WeekPayload> {
-    return this.request<WeekPayload>(API_PATHS.week, {}, { cacheTtlMs: 15 * 60 * 1000 });
+    return this.request<WeekPayload>(API_PATHS.week, {}, { cacheTtlMs: 15 * 60 * 1000, swr: true });
   }
 
   getWeekAlbums(issueId: number | string, type: string | number, page = 1): Promise<WeekFilterPayload> {

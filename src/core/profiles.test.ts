@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { UI_KEYS } from "./constants";
 import {
   applyProfile,
@@ -17,7 +17,7 @@ describe("配置档案：保存/应用/删除", () => {
   it("保存当前整套键的快照；应用写回并清掉快照没有的键", () => {
     localStorage.setItem(UI_KEYS.detailLayout, "{\"blocks\":[]}");
     localStorage.setItem(UI_KEYS.themeScale, "{\"accent\":\"blue\"}");
-    const p = saveProfile("夜间护眼版");
+    const p = saveProfile("夜间护眼版")!;
     expect(p.name).toBe("夜间护眼版");
     expect(listProfiles()).toHaveLength(1);
 
@@ -30,7 +30,7 @@ describe("配置档案：保存/应用/删除", () => {
   });
 
   it("重命名与删除；应用不存在的 id 返回 false", () => {
-    const p = saveProfile("甲");
+    const p = saveProfile("甲")!;
     renameProfile(p.id, "乙");
     expect(listProfiles()[0].name).toBe("乙");
     expect(applyProfile("no-such-id")).toBe(false);
@@ -39,15 +39,22 @@ describe("配置档案：保存/应用/删除", () => {
   });
 
   it("对空名称兜底命名，不产生空档案名", () => {
-    const p = saveProfile("   ");
+    const p = saveProfile("   ")!;
     expect(p.name.length).toBeGreaterThan(0);
+  });
+
+  it("写失败返回 null 而不是假报成功（2026-12-12 审查回归）", () => {
+    const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("QuotaExceeded"); });
+    try {
+      expect(saveProfile("写不进去")).toBeNull();
+    } finally { spy.mockRestore(); }
   });
 });
 
 describe("配置档案：导入导出", () => {
   it("导出→清空→导入往返，档案内容一致（id 重新生成）", () => {
     localStorage.setItem(UI_KEYS.themeScale, "{\"accent\":\"red\"}");
-    const orig = saveProfile("往返测试");
+    const orig = saveProfile("往返测试")!;
     const json = exportProfiles();
     localStorage.clear();
     expect(listProfiles()).toHaveLength(0);

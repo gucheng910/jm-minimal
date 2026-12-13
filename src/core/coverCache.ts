@@ -5,8 +5,9 @@
  * `capacitor://localhost`，Cache API 在该 scheme 下可用性未经验证（离线库因此给 iOS 走 Filesystem）。
  * IndexedDB 在两种壳里都稳，而且这里的读写都发生在 **Worker** 里（不占主线程）。
  *
- * 键就用**完整 URL**（含 `?t=<update_at>`）：JM 的封面地址带 t 签权参数，`update_at` 一变 URL 就变，
- * 天然实现了"过期即失效"，不需要再算 TTL。仍保留一个最大年龄兜底（防止永不清理）。
+ * 键 = URL 的 **路径 + 查询**（剥掉 scheme+host）：图床镜像换 host 时同一张封面仍命中缓存，
+ * 不再整列重下载；`?t=<update_at>` 仍在键里，`update_at` 一变键就变，天然实现"过期即失效"。
+ * 仍保留一个最大年龄兜底（防止永不清理）。
  *
  * 所有函数都不抛异常（IDB 不可用/被占用/配额满都静默降级成"没有缓存"）——
  * 缓存只是加速，缺了必须不影响显示。
@@ -47,8 +48,10 @@ function openDb(): Promise<IDBDatabase | null> {
       }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => resolve(null);
-    req.onblocked = () => resolve(null);
+    // 失败/被阻塞时清掉缓存的 Promise，下次调用重试：原来 resolve(null) 后
+    // 永久缓存 null，别的标签页占着升级时本会话 IDB 就此死亡（2026-12-12 审查）
+    req.onerror = () => { dbPromise = null; resolve(null); };
+    req.onblocked = () => { dbPromise = null; resolve(null); };
   });
   return dbPromise;
 }
@@ -68,10 +71,15 @@ function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<
   }));
 }
 
+/** 缓存键：剥掉 scheme+host，只留路径+查询（镜像换 host 不换键；blob:/data: 解析失败时用原串兜底） */
+function cacheKey(url: string): string {
+  try { const u = new URL(url); return u.pathname + u.search; } catch { return url; }
+}
+
 /** 读一张封面；没命中返回 null */
 export async function coverGet(url: string): Promise<Blob | null> {
   if (!url) return null;
-  const rec = await run<CoverRecord | undefined>("readonly", (s) => s.get(url) as IDBRequest<CoverRecord | undefined>);
+  const rec = await run<CoverRecord | undefined>("readonly", (s) => s.get(cacheKey(url)) as IDBRequest<CoverRecord | undefined>);
   if (!rec || !rec.blob) return null;
   if (Date.now() - (rec.ts || 0) > MAX_AGE_MS) return null; // 太老：当作没有（新的会在下次写入时落盘）
   return rec.blob;
@@ -85,15 +93,25 @@ export async function coverGet(url: string): Promise<Blob | null> {
 export async function coverPut(url: string, blob: Blob): Promise<boolean> {
   if (!url || !blob || !blob.size) return false;
   const ts = Date.now();
-  const rec: CoverRecord = { url, blob, ts, size: blob.size };
+  const rec: CoverRecord = { url: cacheKey(url), blob, ts, size: blob.size };
   const ok = await run<IDBValidKey>("readwrite", (s) => s.put(rec) as IDBRequest<IDBValidKey>);
   if (ok === null) return false;
   await evict();
   return true;
 }
 
-/** 按 LRU 淘汰；同时清掉过老条目 */
+let writesSinceFullEvict = 0;
+
+/** 按 LRU 淘汰；同时清掉过老条目。
+ *  快路径：只用 getAllKeys 数条数（不物化 blob），没超限时每 25 写才全量查一次字节数；
+ *  原实现每次 coverPut 都 getAll 把全库 blob 拉进 Worker 内存排序（2026-12-12 审查）。 */
 export async function evict(): Promise<void> {
+  const keys = await run<IDBValidKey[]>("readonly", (s) => s.getAllKeys() as IDBRequest<IDBValidKey[]>);
+  if (!keys) return;
+  writesSinceFullEvict += 1;
+  const overCount = keys.length > MAX_ENTRIES;
+  if (!overCount && writesSinceFullEvict % 25 !== 0) return;
+  writesSinceFullEvict = 0;
   const all = await run<CoverRecord[]>("readonly", (s) => s.getAll() as IDBRequest<CoverRecord[]>);
   if (!all || all.length === 0) return;
   const now = Date.now();
@@ -104,7 +122,7 @@ export async function evict(): Promise<void> {
   for (const r of sorted) {
     const tooOld = now - (r.ts || 0) > MAX_AGE_MS;
     if (!tooOld && count <= MAX_ENTRIES && bytes <= MAX_BYTES) break;
-    if (doomed.length >= 20) break;
+    if (doomed.length >= 200) break; // 一次最多删 200 条（原 20 条收敛太慢：超限要连写数次才追上）
     doomed.push(r.url);
     count -= 1;
     bytes -= (r.size || 0);
@@ -112,6 +130,12 @@ export async function evict(): Promise<void> {
   for (const url of doomed) {
     await run<undefined>("readwrite", (s) => s.delete(url) as IDBRequest<undefined>);
   }
+}
+
+/** 删除单张封面（解码坏体自愈用：删掉后下次重新下载，见 imageWorker） */
+export async function coverDelete(url: string): Promise<void> {
+  if (!url) return;
+  await run<undefined>("readwrite", (s) => s.delete(cacheKey(url)) as IDBRequest<undefined>);
 }
 
 /** 统计（诊断/测试用） */

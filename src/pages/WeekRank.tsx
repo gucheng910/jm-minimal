@@ -15,6 +15,8 @@ interface Props {
   onIssueChange: (v: string) => void;
   onTypeChange: (v: string) => void;
   onLoad: () => void;
+  onLoadMore?: () => void;
+  hasMore?: boolean;
   onOpenAlbum: (a: AlbumSummary) => void;
   /** 内联渲染时不需要（没有"上一页"可返回） */
   onBack?: () => void;
@@ -33,6 +35,8 @@ export default function WeekRank({
   onIssueChange,
   onTypeChange,
   onLoad,
+  onLoadMore,
+  hasMore,
   onOpenAlbum,
   onBack,
   inline
@@ -50,10 +54,18 @@ export default function WeekRank({
           <option value="">全部类型</option>
           {payload.type.map((t) => <option key={String(t.id)} value={String(t.id)}>{String(t.title)}</option>)}
         </select>
-        <button disabled={busy || !issue} onClick={onLoad}>加载该期</button>
+        {/* "点了没反应"的一种：切换期号后加载是弱网下 1~3s 的操作，按钮只变灰、
+            文案不变、内容区又是空网格 —— 用户会以为按钮坏了。 */}
+        <button disabled={busy || !issue} onClick={onLoad}>{busy ? "加载中…" : "加载该期"}</button>
       </div>
+      {busy && items.length === 0 && <p className="muted">正在加载该期…</p>}
       {items.length === 0 && error && <div className="card err">{error}</div>}
       <AlbumGrid key={gridKey} items={items} onOpen={onOpenAlbum} />
+      {hasMore && (
+        <div style={{ textAlign: "center", marginTop: 12 }}>
+          <button className="ghost" disabled={busy} onClick={() => onLoadMore?.()}>加载更多</button>
+        </div>
+      )}
     </div>
   );
 }

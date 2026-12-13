@@ -29,6 +29,8 @@ export interface AlbumFeedProps {
   hasMore: boolean;
   busy: boolean;
   error: string;
+  /** 列表失败后的"重试"入口（透传给 FeedError） */
+  onRetry?: () => void;
   onOpen: (a: AlbumSummary) => void;
   /** 给了就在卡片上显示删除角标（收藏/足迹的管理模式用） */
   onRemove?: (a: AlbumSummary) => void;
@@ -47,6 +49,7 @@ export function AlbumFeed({
   hasMore,
   busy,
   error,
+  onRetry,
   onOpen,
   onRemove,
   onLoadMore,
@@ -58,7 +61,7 @@ export function AlbumFeed({
   return (
     <>
       {/* 错误只在"列表还是空的"时候占位；已有内容时错误靠 toast/其他方式告知，不该顶掉列表 */}
-      <FeedError error={items.length === 0 ? error : ""}>{errorActions}</FeedError>
+      <FeedError error={items.length === 0 ? error : ""} onRetry={onRetry}>{errorActions}</FeedError>
       {busy && !error && items.length === 0 ? <SkeletonGrid /> : null}
       {empty}
       <AlbumGrid key={gridKey} items={items} onOpen={onOpen} onRemove={onRemove} />

@@ -69,6 +69,16 @@ describe("saveHistory", () => {
     expect(loadHistory().map((x) => x.name)).toEqual(["乙", "甲"]);
   });
 
+  it("上限提高后 120 本不再被截掉（旧实现截到 50 条）", () => {
+    const raw = Array.from({ length: 120 }, (_, i) => ({
+      id: String(i), bookId: String(i), name: "n" + i, lastReadAt: 1000 + i
+    }));
+    localStorage.setItem(UI_KEYS.history, JSON.stringify(raw));
+    const list = loadHistory();
+    expect(list).toHaveLength(120);
+    expect(list[0].name).toBe("n119");
+  });
+
   it("超过上限截断到 HISTORY_MAX", () => {
     for (let i = 0; i < HISTORY_MAX + 5; i++) {
       saveHistory(entry({ id: String(i), bookId: String(i), name: "n" + i, lastReadAt: 1000 + i }));

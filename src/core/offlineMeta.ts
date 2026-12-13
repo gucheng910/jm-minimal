@@ -57,9 +57,10 @@ function openDb(): Promise<IDBDatabase | null> {
       }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => resolve(null);
-    // 别的标签页占着旧版本：降级为「无 IDB」，调用方走内存兜底
-    req.onblocked = () => resolve(null);
+    // 失败/被阻塞时清掉缓存的 Promise，允许下次重试（原来 resolve(null) 后永久缓存 null，
+    // 别的标签页占着升级时本会话 IDB 就此死亡）（2026-12-12 审查）
+    req.onerror = () => { dbPromise = null; resolve(null); };
+    req.onblocked = () => { dbPromise = null; resolve(null); };
   });
   return dbPromise;
 }

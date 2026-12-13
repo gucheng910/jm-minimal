@@ -2,6 +2,7 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import "./index.css";
 import { registerPwa } from "./pwa";
+import { flushPendingWrites } from "./core/debounceStorage";
 import { initDnsClean } from "./core/dnsClean";
 import { applyLowFx, isLowFx } from "./core/lowfx";
 import { applyThemeScale, loadThemeScale } from "./core/themeScale";
@@ -17,6 +18,15 @@ applyThemeScale(loadThemeScale());
 applyAppearance(loadAppearance());
 // 禁止浏览器自动滚动恢复（SPA 内部手动管理）
 try { history.scrollRestoration = "manual"; } catch { /* ignore */ }
+
+// 防抖写盘的兜底（2026-12-13 审计）：足迹（500ms）、搜索记录（300ms）、话→书映射（800ms）
+// 都走 debouncedSetJSON，而生产代码从来没调用过 flushPendingWrites —— 切后台/杀进程会丢掉
+// 最后一次记录（刚读完那一话不进足迹；话→书映射丢了会把连载按话拆成多条，直到重新打开该书）。
+// pagehide + 页面隐藏各落一次盘（幂等覆盖写，代价可忽略）。
+window.addEventListener("pagehide", flushPendingWrites);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") flushPendingWrites();
+});
 registerPwa();
 // 桌面端：按偏好启用内置 DNS 清洗（Web/Android 无桥自动跳过）
 initDnsClean();

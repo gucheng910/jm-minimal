@@ -93,8 +93,16 @@ interface OfflineBackend {
 /** 只读路径共用的存在性判断（两个实现都不允许在这里创建任何东西） */
 async function tryFetch(url: string, attempt = 0): Promise<Blob | null> {
   try {
-    const resp = await fetch(url, { mode: "cors", cache: "no-store" });
-    if (resp.ok) return await resp.blob();
+    // 加超时：半开连接（TCP 连上不发数据）会把下载永远挂死，且暂停/删除都打不断（2026-12-12 审查）
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (ctrl) timer = setTimeout(() => ctrl.abort(), 30000);
+    try {
+      const resp = await fetch(url, { mode: "cors", cache: "no-store", ...(ctrl ? { signal: ctrl.signal } : {}) });
+      if (resp.ok) return await resp.blob();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   } catch { /* 下一次尝试 */ }
   if (attempt === 0) {
     await new Promise((r) => setTimeout(r, 400));
@@ -206,6 +214,7 @@ class CacheBackend implements OfflineBackend {
   async hasPage(id: string, url: string): Promise<boolean> {
     if (!this.available()) return false;
     try {
+      if (!(await caches.has(cacheName(id)))) return false; // 只读先 has()，避免凭空造 cache（1.7.2 纪律）
       const cache = await caches.open(cacheName(id));
       const hit = await cache.match(url);
       return Boolean(hit && hit.ok);
@@ -227,7 +236,10 @@ class CacheBackend implements OfflineBackend {
       order.sort((a, b) => a.page - b.page);
       await this.writeOrder(cache, order);
       return true;
-    } catch {
+    } catch (err) {
+      // Web/PWA 的配额错误就发生在 cache.put 这里：以前这层 catch 完全静默，
+      // 任务失败只显示「有 N 页缓存失败，可重试」，用户看不出是空间问题（2026-12-13 加）
+      noteFailure(failureStage("写入浏览器存储失败", err), err);
       return false;
     }
   }
@@ -239,7 +251,8 @@ class CacheBackend implements OfflineBackend {
       const cache = await caches.open(cacheName(id));
       await cache.put(coverUrl + "_cover_", new Response(blob, { status: 200 }));
       return true;
-    } catch {
+    } catch (err) {
+      noteFailure(failureStage("封面写入失败", err), err);
       return false;
     }
   }
@@ -247,6 +260,7 @@ class CacheBackend implements OfflineBackend {
   async listPages(id: string): Promise<Array<{ page: number; ext: string; key?: string }>> {
     if (!this.available()) return [];
     try {
+      if (!(await caches.has(cacheName(id)))) return []; // 只读先 has()
       const cache = await caches.open(cacheName(id));
       // 优先用记录的页序；没有（老缓存）才回落字典序
       const order = await this.readOrder(cache);
@@ -268,6 +282,7 @@ class CacheBackend implements OfflineBackend {
   async hasCover(id: string): Promise<boolean> {
     if (!this.available()) return false;
     try {
+      if (!(await caches.has(cacheName(id)))) return false;
       const cache = await caches.open(cacheName(id));
       const keys = await cache.keys();
       return keys.some((k) => String(k.url).includes("_cover_"));
@@ -276,9 +291,9 @@ class CacheBackend implements OfflineBackend {
     }
   }
 
-  /** 把已存的响应重新包成 blob URL（与旧实现一致：每次调用一个新的 blob URL） */
   private async blobUrlOf(id: string, key: string): Promise<string> {
     try {
+      if (!(await caches.has(cacheName(id)))) return "";
       const cache = await caches.open(cacheName(id));
       const hit = await cache.match(key);
       if (hit && hit.ok) return URL.createObjectURL(await hit.blob());
@@ -286,8 +301,11 @@ class CacheBackend implements OfflineBackend {
     return "";
   }
 
+
+
   async pageUrl(id: string, page: number, _ext: string): Promise<string> {
     if (!this.available()) return "";
+    if (!(await caches.has(cacheName(id)))) return "";
     const cache = await caches.open(cacheName(id)).catch(() => null);
     if (!cache) return "";
     const order = await this.readOrder(cache);
@@ -312,9 +330,24 @@ class CacheBackend implements OfflineBackend {
     return url;
   }
 
+  /**
+   * 作废本后端的封面 blob URL 缓存。
+   * 必须在 `releaseOfflinePageUrls()`（阅读器卸载会 revoke 全部 blob）时调用：
+   * 否则 Map 里留着已 revoke 的地址，缓存中心再挂载时拿到死链（2026-12-12 审查）。
+   * 不能改成"每次取用时 fetch 校验"——那会让每个封面每次重新 createObjectURL，反而泄漏 blob。
+   */
+  invalidateCoverUrls(): void {
+    this.covers.clear();
+  }
+
   async removeDir(id: string): Promise<void> {
     if (!this.available()) return;
-    try { await caches.delete(cacheName(id)); } catch { /* ignore */ }
+    try {
+      // covers Map 的键是 coverUrl+"_cover_"（不含 id），删任一话时清空全部以保一致，
+      // 避免删后重下拿到死链/旧图（2026-12-12 审查）
+      this.covers.clear();
+      await caches.delete(cacheName(id));
+    } catch { /* ignore */ }
   }
 
   async allIds(): Promise<string[]> {
@@ -376,6 +409,26 @@ function base64FromBuffer(buf: ArrayBuffer): string {
  */
 let lastNativeFailure = "";
 let lastLoggedFailure = "";
+/**
+ * 「写不进去是因为空间满了」判定。
+ *
+ * 浏览器侧是 QuotaExceededError（name = "QuotaExceededError"，Chrome 的 message 是
+ * "The quota has been exceeded."），原生 Filesystem 在磁盘满时给的是 ENOSPC
+ * （"No space left on device"）—— 两者对用户是同一件事：该清空间了。
+ * 只认这几种关键字：其它写入失败（权限 / 路径 / 编码）不能被误报成空间问题。
+ */
+function isSpaceFailure(err: unknown): boolean {
+  const name = String((err as { name?: unknown } | null | undefined)?.name || "").toLowerCase();
+  const msg = String(err instanceof Error ? err.message : err ?? "").toLowerCase();
+  return name.includes("quota") || msg.includes("quota")
+    || msg.includes("no space left") || msg.includes("enospc") || msg.includes("not enough space");
+}
+
+/** 写入失败的 stage：空间不够时换成用户看得懂的原因，其余原样 */
+function failureStage(stage: string, err: unknown): string {
+  return isSpaceFailure(err) ? "存储空间不足" : stage;
+}
+
 function noteFailure(stage: string, detail: unknown): void {
   const text = String(detail instanceof Error ? detail.message : detail).replace(/\s+/g, " ").slice(0, 140);
   lastNativeFailure = stage + "：" + text;
@@ -440,7 +493,15 @@ class NativeBackend implements OfflineBackend {
 
   async putPage(id: string, page: number, url: string, blob: Blob): Promise<boolean> {
     try {
-      const name = pageFile(page, extOf(url) || "jpg");
+      // 页图扩展名不能只看 URL 后缀（无后缀图床页地址会被错命名成 .jpg，真实格式是 png/webp 时变坏页）：
+      // 先从字节魔数判，再回落 URL 后缀（与封面链 sniffCoverFile 同口径，2026-12-12 审查）
+      let ext = "";
+      try {
+        const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+        ext = sniffImageExt(head);
+      } catch { /* 回落到 URL 后缀 */ }
+      if (!ext) ext = extOf(url) || "jpg";
+      const name = pageFile(page, ext);
       const data = base64FromBuffer(await blob.arrayBuffer());
       // 先写页文件（失败就直接返回，不会留下只有 manifest 的空目录）
       await (await FS()).Filesystem.writeFile({
@@ -457,7 +518,7 @@ class NativeBackend implements OfflineBackend {
       await this.writeManifest(id, { ...meta, pages });
       return true;
     } catch (err) {
-      noteFailure("写入沙盒失败", err);
+      noteFailure(failureStage("写入沙盒失败", err), err);
       return false;
     }
   }
@@ -506,7 +567,7 @@ class NativeBackend implements OfflineBackend {
       await this.writeManifest(id, { ...meta, coverUrl, coverExt: ext });
       return true;
     } catch (err) {
-      noteFailure("封面写入失败", err);
+      noteFailure(failureStage("封面写入失败", err), err);
       return false;
     }
   }
@@ -633,13 +694,29 @@ class NativeBackend implements OfflineBackend {
   }
 
   async pageUrl(id: string, page: number, ext: string): Promise<string> {
-    const file = pageFile(page, ext);
-    const key = this.path(id, file);
+    // 快路径：按调用方给的 ext 直取（绝大多数情况命中，不额外碰文件系统）
+    const fastKey = this.path(id, pageFile(page, ext || "jpg"));
+    const fastHit = this.pageUrls.get(fastKey);
+    if (fastHit) return fastHit;
+    try {
+      const uri = await (await FS()).Filesystem.getUri({ path: fastKey, directory: Directory.Data });
+      const url = Capacitor.convertFileSrc(uri.uri);
+      this.pageUrls.set(fastKey, url);
+      return url;
+    } catch { /* 快路径没这个文件：走下面的真实文件名兜底 */ }
+    // 兜底：老缓存的扩展名可能与实际不符（URL 无后缀时曾一律落成 .jpg），
+    // 按目录里 `pXXXX.*` 前缀搜真实文件名再取一次（2026-12-12 审查）
+    let name = "";
+    try {
+      const r = await (await FS()).Filesystem.readdir({ path: this.dir(id), directory: Directory.Data });
+      name = r.files.map((f) => f.name)
+        .find((n) => new RegExp("^p" + String(page).padStart(4, "0") + "\\.", "i").test(n)) || "";
+    } catch { /* ignore */ }
+    if (!name) return "";
+    const key = this.path(id, name);
     const cached = this.pageUrls.get(key);
     if (cached) return cached;
     try {
-      // Directory.Data 的 getUri 返回 file://…；convertFileSrc 再转成 WKWebView 能加载的地址
-      // （iOS 上是 capacitor://localhost/_capacitor_file_…，Android 上是 http://localhost/_capacitor_file_…）
       const uri = await (await FS()).Filesystem.getUri({ path: key, directory: Directory.Data });
       const url = Capacitor.convertFileSrc(uri.uri);
       this.pageUrls.set(key, url);
@@ -672,6 +749,10 @@ class NativeBackend implements OfflineBackend {
 
   async removeDir(id: string): Promise<void> {
     try {
+      // 作废该话缓存的 file:// URL（pageUrls/pageUrls），避免删后重下拿死链
+      for (const k of this.pageUrls.keys()) {
+        if (k.startsWith(this.dir(id) + "/")) this.pageUrls.delete(k);
+      }
       await (await FS()).Filesystem.rmdir({ path: this.dir(id), directory: Directory.Data, recursive: true });
     } catch { /* 目录不存在：正常 */ }
   }
@@ -806,6 +887,8 @@ export function releaseOfflinePageUrls(): number {
     try { URL.revokeObjectURL(url); n += 1; } catch { /* ignore */ }
   }
   activeBlobURLs.clear();
+  // 封面 blob URL 也在这批里被 revoke 了：同步作废后端缓存，否则下次拿到死链
+  cacheBackend.invalidateCoverUrls();
   return n;
 }
 
@@ -969,7 +1052,9 @@ export async function cacheCover(id: number | string, coverUrl: string): Promise
    * 这条退路是为了绕开 WebView 的 CORS：图床普遍不给 `Access-Control-Allow-Origin`，
    * 而 `<img src>` 不受 CORS 约束，所以「列表有封面、缓存没有」完全可能同时成立。
    */
-  const ok = await backend().putCover(sid, coverUrl, blob);
+  // 封面写入与 putPage 共用同一把按 id 的写锁：putCover 的文件操作 + manifest 更新
+  // 不能与并发的 putPage 互相覆盖（2026-12-12 审查）
+  const ok = await withWriteLock(sid, async () => backend().putCover(sid, coverUrl, blob));
   if (ok) {
     // 扫描结果有 1.5s 记忆：不主动作废的话，刚补上的封面在缓存中心里要等过期才出现
     invalidateCacheScan();
@@ -1063,7 +1148,10 @@ export async function pruneEmptyCaches(exclude: Set<string> = new Set()): Promis
       try {
         const pages = await backend().listPages(id);
         const meta = await backend().manifest(id);
-        if (pages.length === 0 && !meta?.coverUrl) {
+        const hasCover = backend().kind === "cache"
+          ? await backend().hasCover(id)   // Web 后端：封面存在时不算空（manifest 恒 null，旧判据会误删纯封面缓存）
+          : Boolean(meta?.coverUrl);
+        if (pages.length === 0 && !hasCover) {
           await backend().removeDir(id);
           n += 1;
         }

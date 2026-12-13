@@ -3,6 +3,15 @@
   /** 驱动用 `?jmupd=desktop,upgrade` 这类参数开关桩的行为（逗号可叠加） */
   const JMUPD = (location.search.match(/jmupd=([a-z,]+)/g) || []).join(",");
   /**
+   * `?jmstub=1`：网络故障注入环境（driver-net 专用；其它套件不带这个 query → 逐字不变）。
+   * 开启后做三件事：
+   *  ① 线路表多给一条线路（hedge 的"备份线路"必须真实存在于线路表里才有的挑）；
+   *  ② 装 `window.__netStub` 控制面（setHostDelay / setHostFail / clear）；
+   *  ③ 把每次业务请求的 host / 起止时间记进 `window.__netHits`，driver 用它量"首个回包"到底多快。
+   */
+  const JMSTUB = /[?&]jmstub=1/.test(location.search);
+  const HOST2 = "mock2.jm.local";
+  /**
    * 桌面更新桥的假实现（v3.16，只在 `?jmupd=desktop` 时注入）。
    *
    * 为什么需要它：`isDesktop` 是**模块加载期**读一次 `window.__jmDesktop` 的常量，
@@ -42,7 +51,9 @@
     };
   }
   try {
-    localStorage.setItem("jmclient.hostcfg.v1", JSON.stringify({ ts: Date.now(), cfg: { Setting: [HOST], Server: [HOST], jm3_Server: [[HOST, "線路1"]] } }));
+    // ?jmstub=1 时多一条线路；默认仍只有「線路1」一条，选线/测速行为与改造前逐字一致。
+    const jm3Server = JMSTUB ? [[HOST, "線路1"], [HOST2, "線路2"]] : [[HOST, "線路1"]];
+    localStorage.setItem("jmclient.hostcfg.v1", JSON.stringify({ ts: Date.now(), cfg: { Setting: [HOST], Server: [HOST], jm3_Server: jm3Server } }));
     localStorage.setItem("jmclient.autoSelect.v1", JSON.stringify({ host: HOST, shunt: "1", ts: Date.now() }));
     localStorage.setItem("jmclient.tosAccepted.v1", "1");
     // 更新驱动的「升级场景」：把"看过的版本"写成一个更老的版本 → 应用判定为升级、弹更新日志。
@@ -129,6 +140,55 @@
   })();
   const img = () => new Response(PNG, { status: 200, headers: { "content-type": "image/png" } });
 
+  // ── 网络故障注入控制面（仅 ?jmstub=1 安装；默认不装 = 对既有套件零影响）──────────────
+  // driver-net 的用法：把「当前线路」注入成 4s 延迟 + 永久断开（抛 TypeError 模拟网络层断开；
+  // 不能用 HTTP 500 —— 应用把 5xx 当"服务端已答复"，走的是另一些分支），备份线路注入 20ms，
+  // 然后打一次真实业务 GET，看首个回包是不是 ~300ms（hedge 抢在死线路超时前回来）。
+  // 匹配规则：pattern 含 "://" 或 "/" → 按完整 URL 子串；否则按 host（精确或子域后缀）。
+  // 只作用于**业务请求**：图片/脚本/样式/清单等静态资源后缀直接跳过（不同时拖慢桩自己的响应）。
+  const NET_DELAY = [];
+  const NET_FAIL = [];
+  const netMatch = (pattern, url, host) => {
+    const p = String(pattern || "");
+    if (!p) return false;
+    if (p.includes("://") || p.includes("/")) return url.includes(p);
+    return host === p || host.endsWith("." + p);
+  };
+  let netStub = null;
+  if (JMSTUB) {
+    const drop = (list, pattern) => {
+      for (let i = list.length - 1; i >= 0; i--) if (list[i].pattern === String(pattern || "")) list.splice(i, 1);
+    };
+    netStub = {
+      /** 本环境线路表里的两条 host（driver 拿另一条当备份线路） */
+      hosts: () => [HOST, HOST2],
+      setHostDelay(pattern, ms) {
+        drop(NET_DELAY, pattern);
+        const n = Number(ms);
+        if (pattern && n > 0) NET_DELAY.push({ pattern: String(pattern), ms: n });
+        return netStub;
+      },
+      /** times = Infinity 永久失败；有限值 = 只失败接下来 N 次（"失败"在延迟之后才消耗） */
+      setHostFail(pattern, times = Infinity) {
+        drop(NET_FAIL, pattern);
+        const n = times === Infinity ? Infinity : Math.max(1, Math.floor(Number(times) || 1));
+        if (pattern) NET_FAIL.push({ pattern: String(pattern), times: n, used: 0 });
+        return netStub;
+      },
+      clear() { NET_DELAY.length = 0; NET_FAIL.length = 0; return netStub; },
+      /** 只读诊断：注入后某条 URL 到底会命中什么（driver 失败时把结果打进日志） */
+      explain(target) {
+        const u = new URL(target, location.href);
+        const d = NET_DELAY.find((r) => netMatch(r.pattern, u.href, u.hostname));
+        const f = NET_FAIL.find((r) => netMatch(r.pattern, u.href, u.hostname) && (r.times === Infinity || r.used < r.times));
+        return { host: u.hostname, delayMs: d ? d.ms : 0, fail: Boolean(f) };
+      }
+    };
+    // 业务请求观测：driver 用 end-start 以及"注入后的首个 ok"算首个回包时间。
+    window.__netHits = [];
+    window.__netStub = netStub;
+  }
+
   // ?e2ecache=1：预置「已缓存 2 话的连载书」——localStorage 队列 + IndexedDB 元数据 + Cache API 图片
   // 必须在 App 模块初始化前写入（cacheTasks 在模块顶层读 localStorage）
   if (location.search.includes("e2ecache=1")) {
@@ -182,7 +242,8 @@
     })();
   }
 
-  window.fetch = async (input, init) => {
+  // 原始 fetch 实现；?jmstub=1 时在它外面再包一层观测/注入（默认原样挂到 window.fetch）。
+  const rawFetch = async (input, init) => {
     const url = typeof input === "string" ? input : (input && input.url) || "";
     const u = new URL(url, location.href);
     const p = u.pathname.replace(/^\//, "");
@@ -344,4 +405,54 @@
     window.__reqs.push({ path: p, url: u.href.slice(0, 80) });
     return json([]);
   };
+
+  if (!netStub) {
+    window.fetch = rawFetch;
+  } else {
+    // 静态资源（图片/脚本/样式/清单）不参与注入：driver-net 只针对业务接口拓扑。
+    const STATIC_RE = /\.(?:js|mjs|css|map|json|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf)$/i;
+    window.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const u = new URL(url, location.href);
+      const hit = {
+        host: u.hostname,
+        path: u.pathname.replace(/^\//, ""),
+        method: String((init && init.method) || "GET").toUpperCase(),
+        url: u.href.slice(0, 120),
+        start: Date.now(),
+        end: 0,
+        ok: false,
+        err: "",
+        delayMs: 0,
+        failed: false
+      };
+      window.__netHits.push(hit);
+      if (window.__netHits.length > 300) window.__netHits.splice(0, window.__netHits.length - 300);
+      try {
+        if (!STATIC_RE.test(u.pathname)) {
+          // 先延迟、后失败：主线路必须"挂着不回"（不是立刻抛），hedge 才有机会在 hedgeDelay 后并发备份。
+          const delayRule = NET_DELAY.find((r) => netMatch(r.pattern, u.href, u.hostname));
+          if (delayRule) {
+            hit.delayMs = delayRule.ms;
+            await new Promise((r) => setTimeout(r, delayRule.ms));
+          }
+          const failRule = NET_FAIL.find((r) => netMatch(r.pattern, u.href, u.hostname) && (r.times === Infinity || r.used < r.times));
+          if (failRule) {
+            failRule.used += 1;
+            hit.failed = true;
+            hit.end = Date.now();
+            throw new TypeError("netstub fail");
+          }
+        }
+        const resp = await rawFetch(input, init);
+        hit.ok = true;
+        hit.end = Date.now();
+        return resp;
+      } catch (e) {
+        if (!hit.end) hit.end = Date.now();
+        if (!hit.err) hit.err = String((e && e.message) || e);
+        throw e;
+      }
+    };
+  }
 })();

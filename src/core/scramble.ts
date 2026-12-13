@@ -37,7 +37,8 @@ export function scrambleSliceCount(albumId: number | string, pageName: string): 
  *  <img> 路径（needsUnscramble）与融合路径（Worker 直取字节）共用同一把尺，免得两条路判断走偏 */
 export function pageNeedsUnscramble(url: string, albumId: number | string, scrambleId?: number | string | null): boolean {
   if (scrambleId === undefined || scrambleId === null || scrambleId === "") return false;
-  if (url.includes(".gif")) return false;
+  // gif 只看 pathname 后缀：整条 URL 子串匹配会把查询串含 .gif 的 jpg 误判免重排（显示乱码切块图）
+  if (/\.gif$/i.test(String(url).split(/[?#]/)[0])) return false;
   return !(parseInt(String(albumId), 10) < parseInt(String(scrambleId), 10));
 }
 

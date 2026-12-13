@@ -108,8 +108,21 @@ export function isBackSwipe(
  * DoT/DoH 开关**（设置里根本没有这个入口）——给 iPhone 用户抄 Android 的步骤等于给了条死路。
  * 桌面用不上这条文案（DesktopUpdate 有自己的提示），这里只分 android / ios。
  */
-export const DNS_HINT =
-  getPlatform() === "ios"
-    ? "请先在设置页「DNS 加速」查看 iOS 配置指引（装 DNS 描述文件或用第三方 DNS/代理 App），配置后彻底退出 App 再重进使设置生效，然后重试；若仍失败可尝试切换线路或代理"
-    : "请先到设置页「DNS 加速」按指引配置 DoT 公共 DNS，配置后需删除后台重新进入 App 使设置生效，再重试（若仍失败可尝试切换线路）";
+/**
+ * 桌面壳（Electron）：preload 在页面脚本之前就注入了 `window.__jmDesktop`。
+ * 刻意不 import dnsClean 里的 isDesktop —— platform 是最底层模块，避免 core 内部互相依赖。
+ */
+function isDesktopHost(): boolean {
+  try {
+    return Boolean((window as unknown as { __jmDesktop?: boolean }).__jmDesktop);
+  } catch { return false; }
+}
 
+export const DNS_HINT =
+  isDesktopHost()
+    // 桌面端**不用**配 DoT：壳子里有内置 DNS 清洗（electron/dns-clean.cjs），一个开关就够。
+    // 原来说"删除后台重新进入 App"在 PC 上根本没有对应概念。
+    ? "请到设置页「DNS 加速」打开「内置 DNS 清洗」开关（免配置 DoT），开启后重试；若仍失败可尝试切换线路"
+    : getPlatform() === "ios"
+      ? "请先在设置页「DNS 加速」查看 iOS 配置指引（装 DNS 描述文件或用第三方 DNS/代理 App），配置后彻底退出 App 再重进使设置生效，然后重试；若仍失败可尝试切换线路或代理"
+      : "请先到设置页「DNS 加速」按指引配置 DoT 公共 DNS，配置后需删除后台重新进入 App 使设置生效，再重试（若仍失败可尝试切换线路）";

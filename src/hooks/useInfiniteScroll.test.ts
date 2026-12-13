@@ -142,4 +142,55 @@ describe("useInfiniteScroll", () => {
     m.unmount();
     expect(instances[0].disconnected).toBe(1);
   });
+
+  /**
+   * 真实 IntersectionObserver 在 observe() 时会**立即投递**当前相交状态。
+   * 旧实现因此会在"触底→失败→busy 回 false→重挂观察器"之间形成 RTT 级死循环。
+   * 这里用 FakeIO 显式模拟这个语义，钉住闩锁行为。
+   */
+  describe("加载失败闩锁（模拟真实 IO 的 observe 即投递）", () => {
+    /** 模拟"观察器一挂上就投递当前相交状态"：instances 里存的是记录对象，直接调它的 cb */
+    function observeAndDeliver(intersecting: boolean) {
+      const io = instances[instances.length - 1];
+      act(() => { io.cb([{ isIntersecting: intersecting }]); });
+    }
+
+    it("失败后不再自动重试；滚出预读区再滚回来才允许重试一次", () => {
+      const fn = vi.fn();
+      const m = mount({ hasMore: true, busy: false, count: 6, onLoadMore: fn });
+
+      // 第一轮：进入预读区 → 触发续页
+      observeAndDeliver(true);
+      expect(fn).toHaveBeenCalledTimes(1);
+
+      // 加载中 → 加载结束但 count 没变（失败）
+      m.rerender({ busy: true });
+      m.rerender({ busy: false });
+      expect(fn).toHaveBeenCalledTimes(1); // 关键：没有立刻再触发
+
+      // 观察器重挂后仍立刻投递"相交" —— 闩锁必须挡住
+      observeAndDeliver(true);
+      expect(fn).toHaveBeenCalledTimes(1);
+
+      // 滚出预读区 → 解锁
+      act(() => { instances[instances.length - 1].cb([{ isIntersecting: false }]); });
+      // 再滚回来 → 允许重试一次
+      observeAndDeliver(true);
+      expect(fn).toHaveBeenCalledTimes(2);
+
+      m.unmount();
+    });
+
+    it("加载成功（count 增加）后闩锁解除，可以继续续页", () => {
+      const fn = vi.fn();
+      const m = mount({ hasMore: true, busy: false, count: 6, onLoadMore: fn });
+      observeAndDeliver(true);
+      expect(fn).toHaveBeenCalledTimes(1);
+      m.rerender({ busy: true });
+      m.rerender({ busy: false, count: 86 }); // 成功：条数变了
+      observeAndDeliver(true);
+      expect(fn).toHaveBeenCalledTimes(2);
+      m.unmount();
+    });
+  });
 });

@@ -25,6 +25,8 @@ import CommentList from "../ui/CommentList";
 import { AlbumGrid } from "../ui/AlbumGrid";
 import { HeartIcon } from "../ui/icons";
 import { albumCoverUrl } from "../ui/AlbumCard";
+import { detailScrollY, onDetailScroll } from "../core/detailScroll";
+import { rememberedCoverUpdateAt } from "../core/coverUrl";
 import { useSheetTransition } from "../hooks/useSheetTransition";
 import { albumTags, authorNames, parsePaid, priceOf } from "../core/albumMeta";
 import { actionButtonSpec } from "../core/actionButton";
@@ -95,17 +97,26 @@ interface Props {
   detail: AlbumDetailData;
   logged: boolean;
   busy: boolean;
+  /** 购买请求在途（与 busy 分开：只靠 busy 时双击会打两次购买请求） */
+  buying?: boolean;
   comments: ForumPayload | null;
   /** 官方返回的评论总数（标签页显示它，而不是"已加载条数"） */
   commentTotal: number;
   commentHasMore: boolean;
   commentLoadingMore: boolean;
+  /** 评论首屏失败（空串 = 正常） */
+  commentError?: string;
+  onRetryComments?: () => void;
   commentText: string;
   backLabel: string;
   onBack: () => void;
   onCopyId: () => void;
   onOpenAuthor: (name: string) => void;
-  onOpenTag: (tag: string) => void;
+  /**
+   * 点标签 → 只读搜索页。第二个参数是**胶囊在屏幕上的矩形**：搜索层从它生长出来
+   * （关掉时缩回同一处），读者看到的是「我点的这颗胶囊长成了一页」。
+   */
+  onOpenTag: (tag: string, origin?: { x: number; y: number; w: number; h: number }) => void;
   /** 登场人物（走 search_type=character 的只读搜索页） */
   onOpenActor: (name: string) => void;
   /** 相关漫画点击 → 打开该漫画详情 */
@@ -113,7 +124,8 @@ interface Props {
   onSwitchChapter: (id: string) => void;
   onBuy: () => void;
   onToggleFavorite: () => void;
-  onRead: () => void;
+  /** 点主按钮进阅读器。参数是点击点：阅读器从这一点「熄灯」扩进来（见 core/curtain） */
+  onRead: (pt?: { x: number; y: number }) => void;
   onCommentChange: (v: string) => void;
   onSubmitComment: () => void;
   onLoadMoreComments: () => void;
@@ -198,10 +210,13 @@ export default function AlbumDetail({
   detail,
   logged,
   busy,
+  buying = false,
   comments,
   commentTotal,
   commentHasMore,
   commentLoadingMore,
+  commentError,
+  onRetryComments,
   commentText,
   backLabel,
   onBack,
@@ -246,20 +261,35 @@ export default function AlbumDetail({
   const descRef = useRef<HTMLParagraphElement | null>(null);
   const coverImgRef = useRef<HTMLImageElement | null>(null);
 
-  // 共享元素：头图命名（与列表卡片同一名字，View Transition 期间 morph）。
+  // 共享元素：头图 + 标题命名（与列表卡片同一对名字 jm-cover / jm-title，View Transition 期间 morph）。
   // 命名常驻到卸载——push 时新快照、pop 时旧快照都靠它；无 VT/低配时跳过（命名本身无开销，但省得白触发快照配对）。
-  useEffect(() => {
+  //
+  // 用 useLayoutEffect 而不是 useEffect：VT 的**新快照在 DOM 提交后立刻抓**，effect 晚一拍就错过，
+  // 标题会退化成「整页换过去」而不是从卡片飞过来（封面那一路用 effect 是历史写法，这里不再跟。
+  // 两条命名都在 layout 相位完成，顺序上一定早于快照）。
+  useLayoutEffect(() => {
     if (isLowFx()) return;
-    const el = coverImgRef.current;
-    if (!el) return;
     try {
       if (!("startViewTransition" in document)) return;
-      el.style.setProperty("view-transition-name", "jm-cover");
-      return () => { el.style.setProperty("view-transition-name", ""); };
+      const el = coverImgRef.current;
+      // 只给**详情浮层里**的那一份命名：编辑画布里的同款 DOM 不在 .detail-layer 里，不能参与
+      // （同名元素在同一快照里出现两次会让浏览器跳过整段转场）。
+      const layer = el ? el.closest<HTMLElement>(".detail-layer") : null;
+      const title = layer ? layer.querySelector<HTMLElement>(".d-title") : null;
+      // 与列表同规矩：图没就绪不命名——命名元素在转场期被快照替换，未就绪会一直顶着占位、结束才突然出图
+      const tryName = () => { if (el && el.complete && el.naturalWidth > 0) el.style.setProperty("view-transition-name", "jm-cover"); };
+      if (el) { tryName(); el.addEventListener("load", tryName); }
+      if (title) title.style.setProperty("view-transition-name", "jm-title");
+      return () => {
+        if (el) { el.removeEventListener("load", tryName); el.style.setProperty("view-transition-name", ""); }
+        if (title) title.style.setProperty("view-transition-name", "");
+      };
     } catch { /* ignore */ }
   }, [detail.id]);
 
   // 头图视差：滚动时封面以 0.32 倍速下移 + 微放大（只动 transform，rAF 合并；transform 在 scrollY=0 时必为空，不干扰共享元素捕获）
+  // ⚠️ 滚动源是**详情浮层自己的滚动容器**（core/detailScroll），不是 window：
+  //    详情页现在是常驻浮层，window.scrollY 是它背后那个列表的位置，读错会让头图在进入瞬间就被位移。
   useEffect(() => {
     if (isLowFx()) return;
     if (typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -268,7 +298,7 @@ export default function AlbumDetail({
       raf = 0;
       const img = coverImgRef.current;
       if (!img || !img.isConnected) return;
-      const y = window.scrollY;
+      const y = detailScrollY();
       const boxH = img.parentElement?.clientHeight || 0;
       if (!boxH || y <= 0) {
         if (img.style.transform) img.style.transform = "";
@@ -278,10 +308,10 @@ export default function AlbumDetail({
       img.style.transform = ty > 0.5 ? "translateY(" + ty + "px) scale(1.08)" : "";
     };
     const onScroll = () => { if (!raf) raf = requestAnimationFrame(apply); };
-    window.addEventListener("scroll", onScroll, { passive: true });
+    const off = onDetailScroll(onScroll);
     apply();
     return () => {
-      window.removeEventListener("scroll", onScroll);
+      off();
       if (raf) cancelAnimationFrame(raf);
       const img = coverImgRef.current;
       if (img) img.style.transform = "";
@@ -385,7 +415,7 @@ export default function AlbumDetail({
    *    拼出来会真的拉取别的作品封面 —— 编辑器里不该出现这种内容）。
    */
   const coverUrl = useMemo(
-    () => (skeleton ? "" : albumCoverUrl({ id: bookIdOf(detail), name: detail.book_name || detail.name, update_at: detail.addtime })),
+    () => (skeleton ? "" : albumCoverUrl({ id: bookIdOf(detail), name: detail.book_name || detail.name, update_at: rememberedCoverUpdateAt(bookIdOf(detail)) || detail.addtime })),
     [detail, skeleton]
   );
 
@@ -592,7 +622,7 @@ export default function AlbumDetail({
             className="d-cover"
             src={coverUrl}
             alt={detail.name}
-            loading="lazy"
+            loading="eager" fetchPriority="high"
             decoding="async"
             onError={(e) => { e.currentTarget.style.display = "none"; }}
           />
@@ -669,6 +699,8 @@ export default function AlbumDetail({
         <CommentList
           comments={comments}
           total={commentCount}
+          error={commentError}
+          onRetry={onRetryComments}
           hasMore={commentHasMore}
           loadingMore={commentLoadingMore}
           text={commentText}
@@ -727,7 +759,10 @@ export default function AlbumDetail({
     tags: tags.length > 0 ? (
       <div className={"d-tags" + (tagForm === "scroll" ? " d-tags-scroll" : "")}>
         {tags.map((t) => (
-          <button key={t} type="button" className="tagchip" style={tagChipStyle(style)} onClick={() => onOpenTag(t)}>{t}</button>
+          <button key={t} type="button" className="tagchip" style={tagChipStyle(style)} onClick={(e) => {
+            const r2 = e.currentTarget.getBoundingClientRect();
+            onOpenTag(t, { x: r2.left, y: r2.top, w: r2.width, h: r2.height });
+          }}>{t}</button>
         ))}
       </div>
     ) : null,
@@ -751,10 +786,11 @@ export default function AlbumDetail({
         <button
           className="btn primary"
           style={actionBtnStyle(style)}
-          disabled={busy}
+          /* 购买在途也要禁用：只靠 busy 的话双击会打两次购买请求 */
+          disabled={busy || buying}
           title={actionBtn.title || undefined}
-          onClick={actionBtn.kind === "buy" ? onBuy : onRead}
-        >{actionBtn.label}</button>
+          onClick={actionBtn.kind === "buy" ? onBuy : (e) => onRead({ x: e.clientX, y: e.clientY })}
+        >{buying && actionBtn.kind === "buy" ? "处理中…" : actionBtn.label}</button>
         {/* 收藏只在"已登录且内容不需要购买"时出现：
             付费未购买时收藏没有意义，这与合并前的行为逐字一致（旧收藏按钮只出现在非付费分支）。 */}
         {logged && !locked && (

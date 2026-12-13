@@ -2,15 +2,17 @@
 // - 离线详情页的数据全部来自 IndexedDB（books/chapters）+ Cache API，飞行模式可用
 // - 目录里标出哪些话已缓存；点未缓存的话走正常网络加载，没网自然报错
 // - 返回键：阅读器 → 离线详情页 → 缓存列表 → 关闭（overlay 不卸载，返回后目录与滚动位置都在）
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBackHandler } from "../hooks/useBackHandler";
+import { useInfiniteScroll } from "../hooks/useInfiniteScroll";
 import { client } from "../core/api";
 import { emit, on } from "../core/bus";
 import {
   cacheList, chapterPages, clearAllCacheTasks, pauseCache, reDownloadCache, rekeyBook, removeCache, resumeCache,
   type CacheTaskMeta
 } from "../core/cacheTasks";
-import { cachedCoverUrl, ensureCovers, pagesFromCache, scanCachedChapters, toOfflinePageUrls, type CachedChapterInfo } from "../core/offline";
+import { cachedCoverUrl, ensureCovers, offlineBackendKind, pagesFromCache, scanCachedChapters, toOfflinePageUrls, type CachedChapterInfo } from "../core/offline";
+import { formatBytes, queryStorage, type StorageEstimate } from "../core/storageQuota";
 import { ensureBookMeta } from "../core/bookSync";
 import { SkeletonRows } from "./SkeletonRows";
 import { knownBookId } from "../core/series";
@@ -75,8 +77,30 @@ function groupByBook(list: CacheTaskMeta[]): BookGroup[] {
 /** 已试过补封面的（模块级）：一话只补一次，避免每次进缓存中心都重下一遍 */
 const coverTried = new Set<string>();
 
+/** 「已缓存」列表一次渲染多少本（本地分段：缓存几十上百本时一次性挂满会明显卡） */
+const DONE_PAGE = 30;
+
+/**
+ * 只比「可能影响封面」的输入。
+ *
+ * 下载进度每 4 页广播一次（cacheTasks 的 notify(true)），而 groupByBook 每次都造新的
+ * group / chapters 对象。若直接比引用，缓存 20 本书时**每个 tick 都要重跑 20 次封面 effect**
+ * —— 每次每话一轮 IDB 查询，还会 revoke 旧 blob URL 换新图，表现就是封面反复闪、
+ * 进缓存中心越久越卡。只有章节集合或封面地址真的变了才该重跑。
+ */
+function sameCoverInputs(a: { group: BookGroup }, b: { group: BookGroup }): boolean {
+  if (a.group.bookId !== b.group.bookId || a.group.cover !== b.group.cover || a.group.title !== b.group.title) return false;
+  const ca = a.group.chapters;
+  const cb = b.group.chapters;
+  if (ca.length !== cb.length) return false;
+  for (let i = 0; i < ca.length; i += 1) {
+    if (ca[i].id !== cb[i].id || (ca[i].cover || "") !== (cb[i].cover || "")) return false;
+  }
+  return true;
+}
+
 /** 封面：优先本书任意一话缓存下来的封面，否则回落到远程 URL（尺寸交给 CSS，避免覆盖 .list-item 的卡片布局） */
-function GroupCover({ group }: { group: BookGroup }) {
+const GroupCover = memo(function GroupCover({ group }: { group: BookGroup }) {
   const [src, setSrc] = useState("");
   const blobRef = useRef("");
   useEffect(() => {
@@ -141,10 +165,12 @@ function GroupCover({ group }: { group: BookGroup }) {
       <span className="thumb-fallback">{group.title.slice(0, 1)}</span>
     </span>
   );
-}
+}, sameCoverInputs);
 
 export default function CacheCenter({ onClose, entering, closing }: { onClose: () => void; entering?: boolean; closing?: boolean }) {
   const [tasks, setTasks] = useState<CacheTaskMeta[]>(cacheList);
+  /** 离线库用量：estimate 拿不到（或原生壳不计入 Origin Storage）时保持 null → 整行不渲染 */
+  const [storage, setStorage] = useState<StorageEstimate | null>(null);
   const [tab, setTab] = useState<"active" | "done">("active");
   const [view, setView] = useState<View>({ kind: "list" });
   const [reading, setReading] = useState<Reading | null>(null);
@@ -154,6 +180,14 @@ export default function CacheCenter({ onClose, entering, closing }: { onClose: (
   const [loadingBook, setLoadingBook] = useState(false);
   /** 正在执行的清理动作（"del:话id" / "re:话id" / "book:书id" / "__all__"）：该项显示进行中、其余不可点 */
   const [actingKey, setActingKey] = useState<string | null>(null);
+  /** 「已缓存」列表已渲染本数（本地分段，滚到底再放 30 本） */
+  const [doneShown, setDoneShown] = useState(DONE_PAGE);
+  /** 浮层自己就是滚动容器：哨兵要拿它当 root（元素进 state，真实挂载后观察器才会按新 root 重建） */
+  const [overlayEl, setOverlayEl] = useState<HTMLDivElement | null>(null);
+  const setOverlay = useCallback((el: HTMLDivElement | null) => {
+    // 卸载时 el=null：组件已经没了，不必 setState；重新挂载时会再进来一次
+    if (el) setOverlayEl(el);
+  }, []);
 
   /**
    * 只扫「指定的这几话」。进某本书的缓存详情只需要自己那几十话 ——
@@ -166,14 +200,42 @@ export default function CacheCenter({ onClose, entering, closing }: { onClose: (
 
   /** 当前打开的书有哪些话（缓存变动后只需要重扫这几话） */
   const bookIdsRef = useRef<string[]>([]);
+  /** 打开书籍的代次：切书 / 退回列表后，上一本的迟到回包不许再写进当前视图（2026-12-13 审计） */
+  const bookGenRef = useRef(0);
 
   useEffect(() => {
-    return on("jm:caches", () => {
+    let alive = true;
+    /**
+     * 离线库占用：estimate 反映的是 Origin Storage（Cache API / IndexedDB / localStorage），
+     * 而原生壳（Android/iOS）的页图写在 Filesystem 沙盒里、不计入其中 —— 这时它只会报出
+     * 几 MB 元数据，显示成「离线库占用」是错的（严重低报），宁可不渲染这一行。
+     */
+    const refreshStorage = () => {
+      if (offlineBackendKind() !== "cache") { if (alive) setStorage(null); return; }
+      void queryStorage().then((v) => { if (alive) setStorage(v); });
+    };
+    refreshStorage(); // 挂载时先查一次
+    const off = on("jm:caches", (e) => {
+      // 任务进度/状态变了：重算分组（进行中列表的百分比来自 tasks）
       setTasks(cacheList());
+      /**
+       * 进度 tick（每下完 4 页一次）只刷数字，不重扫 IDB：
+       * 原来每个 tick 都把当前这本书的全部话再 scanCachedChapters 一遍，
+       * 缓存中心开着下载、书又有几百话时，表现就是「越看越卡」。状态变化（done/failed）才重扫。
+       */
+      if (e.progress) return; // 进度 tick 也不查 estimate：每 4 页一次会把调用刷爆
+      refreshStorage();
       const ids = bookIdsRef.current;
       if (ids.length) void refreshCached(ids);
     });
+    return () => { alive = false; off(); };
   }, [refreshCached]);
+
+  // 切回「已缓存」从第一段开始（「进行中」通常只有几本，不分段）
+  useEffect(() => { setDoneShown(DONE_PAGE); }, [tab]);
+
+  // 退回列表 / 换书：让在途的本地读取与后台元数据补全作废（否则 B 的详情页会显示 A 的书名目录）
+  useEffect(() => { if (view.kind !== "book") bookGenRef.current += 1; }, [view]);
 
   // 离线阅读时进入沉浸全屏（隐藏顶栏/底栏）
   useEffect(() => {
@@ -182,24 +244,31 @@ export default function CacheCenter({ onClose, entering, closing }: { onClose: (
   }, [reading]);
 
   /** 读本地书数据；旧版本缓存缺书级元数据时联网补一次（失败保持降级显示） */
-  const loadBook = useCallback(async (bookId: string): Promise<string> => {
+  const loadBook = useCallback(async (bookId: string, gen: number): Promise<string> => {
+    // 每次 await 之后都要验代次：IDB 慢 / 后台补元数据慢时，用户可能已经切到另一本书。
+    // 原来 await 之后无条件 setBook —— 表现为「打开 B 却显示 A 的书名、作者和目录」。
+    const alive = () => gen === bookGenRef.current;
     setLoadingBook(true);
     let [meta, chapters] = await Promise.all([getBook(bookId), listChapters(bookId)]);
+    if (!alive()) return bookId;
     let effective = bookId;
     if ((!meta || meta.chapters.length === 0) && chapters.length > 0) {
       // 旧版本把「话 id」当书 id 存过：先按 knownBookId 本地纠正（纯 IDB 查询，不联网）
       const hint = knownBookId(chapters[0].chapterId);
       if (hint && hint !== effective) {
         const alt = await getBook(hint);
+        if (!alive()) return bookId;
         if (alt) {
           effective = hint;
           meta = alt;
           chapters = await listChapters(effective);
+          if (!alive()) return bookId;
           rekeyBook(bookId, effective, alt.name);
           setTasks(cacheList());
         }
       }
     }
+    if (!alive()) return bookId;
     setBook(meta);
     setBookChapters(chapters);
     setLoadingBook(false);
@@ -211,17 +280,19 @@ export default function CacheCenter({ onClose, entering, closing }: { onClose: (
     // 元数据补全挪到后台：联网慢/断网都不再卡住目录显示（本地够用时 ensureBookMeta 会直接返回）
     if (chapters.length > 0) {
       void ensureBookMeta(chapters[0].chapterId)
-        .then((filled) => { if (filled) setBook(filled); })
+        .then((filled) => { if (filled && alive()) setBook(filled); })
         .catch(() => { /* 保持本地降级显示 */ });
     }
     return effective;
   }, [refreshCached]);
 
   async function openBook(bookId: string) {
+    const gen = ++bookGenRef.current;
     setView({ kind: "book", bookId });
     setBook(null);
     setBookChapters([]);
-    const effective = await loadBook(bookId);
+    const effective = await loadBook(bookId, gen);
+    if (gen !== bookGenRef.current) return; // 期间已切到别的书 / 退回列表
     if (effective !== bookId) setView({ kind: "book", bookId: effective });
     window.scrollTo(0, 0);
   }
@@ -229,6 +300,16 @@ export default function CacheCenter({ onClose, entering, closing }: { onClose: (
   const groups = useMemo(() => groupByBook(tasks), [tasks]);
   const activeGroups = groups.filter((g) => g.chapters.some((t) => t.status !== "done"));
   const doneGroups = groups.filter((g) => g.chapters.some((t) => t.status === "done"));
+  /** 「已缓存」分段：只有前 doneShown 本进 DOM */
+  const doneVisible = doneGroups.slice(0, doneShown);
+  const doneMore = doneShown < doneGroups.length;
+  const sentinelRef = useInfiniteScroll({
+    hasMore: tab === "done" && doneMore,
+    busy: false,
+    count: doneShown,
+    onLoadMore: () => setDoneShown((s) => Math.min(doneGroups.length, s + DONE_PAGE)),
+    root: overlayEl
+  });
 
   const currentGroup = view.kind === "book" ? groups.find((g) => g.bookId === view.bookId) : undefined;
 
@@ -299,6 +380,11 @@ export default function CacheCenter({ onClose, entering, closing }: { onClose: (
 
   async function deleteBookGroup(g: BookGroup) {
     if (actingKey) return;
+    /**
+     * 二次确认（2026-12-12 复审）。离线缓存是弱网下用户唯一的资产：删了要重新花流量与时间。
+     * 而入口是一个 ~19.5px 高的文字链、旁边就挨着「重下」，误触代价却是整本书。
+     */
+    if (!window.confirm("删除《" + g.title + "》的全部离线缓存？\n\n删掉后需要重新下载才能离线看。")) return;
     setActingKey("book:" + g.bookId);
     try {
       for (const t of g.chapters) await removeCache(t.id);
@@ -332,7 +418,7 @@ export default function CacheCenter({ onClose, entering, closing }: { onClose: (
       if (view.kind === "book") {
         const rest = await listChapters(view.bookId);
         if (rest.length === 0) { setView({ kind: "list" }); }
-        else await loadBook(view.bookId);
+        else await loadBook(view.bookId, bookGenRef.current);
       }
       pushToast("已删除该话缓存", "ok");
     } finally {
@@ -432,11 +518,14 @@ export default function CacheCenter({ onClose, entering, closing }: { onClose: (
 
   // ---- 缓存列表（按书分组）----
   return (
-    <div className="cache-overlay" data-entering={entering ? "" : undefined} data-closed={closing ? "" : undefined}>
+    <div ref={setOverlay} className="cache-overlay" data-entering={entering ? "" : undefined} data-closed={closing ? "" : undefined}>
       <div className="cache-header">
         <div>
           <h2>缓存管理</h2>
           <p className="muted">退出软件后自动停止下载；下载完成的作品可离线阅读</p>
+          {storage && (
+            <p className="muted">离线库占用 {formatBytes(storage.usage)}{storage.quota > 0 ? " · 配额 " + formatBytes(storage.quota) : ""}</p>
+          )}
         </div>
         <button className="ghost" aria-label="关闭" onClick={onClose}><CloseIcon size={18} /></button>
       </div>
@@ -454,6 +543,11 @@ export default function CacheCenter({ onClose, entering, closing }: { onClose: (
           className={"op-link danger cache-clear" + (actingKey === "__all__" ? " busy" : "")}
           onClick={async () => {
             if (actingKey) return;
+            /**
+             * "全部清空"没有任何撤销路径（core/undo 只服务外观配置），
+             * 一次误触就是整个离线库没了。这里加一道确认。
+             */
+            if (!window.confirm("清理全部离线缓存？\n\n将删除所有已下载的话，且无法恢复。")) return;
             setActingKey("__all__");
             try {
               const n = await clearAllCacheTasks();
@@ -503,7 +597,7 @@ export default function CacheCenter({ onClose, entering, closing }: { onClose: (
         <div>
           {doneGroups.length === 0 && <p className="muted cache-empty">还没有已缓存的漫画，阅读器中点「缓存」即可离线观看</p>}
           <div className="list">
-            {doneGroups.map((g) => (
+            {doneVisible.map((g) => (
               <button key={g.bookId} className="list-item" onClick={() => { void openBook(g.bookId); }}>
                 <GroupCover group={g} />
                 <div>
@@ -520,6 +614,12 @@ export default function CacheCenter({ onClose, entering, closing }: { onClose: (
               </button>
             ))}
           </div>
+          {doneGroups.length > DONE_PAGE && (
+            <div className="lib-foot">
+              <span className="muted">{doneMore ? "已显示 " + doneVisible.length + " / " + doneGroups.length + " 本" : "共 " + doneGroups.length + " 本"}</span>
+            </div>
+          )}
+          <div ref={sentinelRef} className="cat-sentinel" aria-hidden="true" />
         </div>
       )}
     </div>

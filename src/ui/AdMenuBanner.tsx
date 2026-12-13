@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { client } from "../core/api";
 import type { AdItem } from "../core/types";
 import { pushToast } from "./toast";
+import { openExternal } from "../core/openExternal";
 
 interface Banner { img: string; link: string; title: string }
 
@@ -84,8 +85,13 @@ export default function AdMenuBanner({ open }: { open: boolean }) {
       className="ad-banner"
       onClick={() => {
         const u = fullUrl(banner.link);
-        if (!u) { pushToast("广告链接不可用", "err"); return; }
-        window.open(u, "_blank");
+        /**
+         * 广告链接来自服务端投放内容（adv_text 里的 <a href>）：只放行 http(s)，
+         * javascript: / intent: / file: 一律拒绝；并用项目的 openExternal ——
+         * WebView 里 window.open 不可靠（core/openExternal 顶部注释），原生壳点了会完全没反应。
+         */
+        if (!/^https?:\/\//i.test(u)) { pushToast("广告链接不可用", "err"); return; }
+        void openExternal(u);
       }}
     >
       <img src={banner.img} alt={banner.title || "广告"} loading="lazy" decoding="async"

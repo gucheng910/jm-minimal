@@ -880,8 +880,12 @@ export function useCanvasDrag(
   useEffect(() => {
     bindLivePointerWatch(); // 模块级：window 上兜一层"驱动指针一消失就强制收尾"
     return () => {
+      // 长按计时必须清：手指按住期间退出编辑器，280ms 后 begin() 会在已卸载实例上 setDragging 并占住全局拖拽锁（2026-12-12 审查）
+      clearTimer();
       stopGhost();
       detachDragListeners();
+      activeRef.current = false;
+      activePointerRef.current = null;
       if (globalDragOwner === idRef.current) { // 别把全局占用标记带走
         globalDragOwner = null;
         ownerPointerId = null;
@@ -901,7 +905,8 @@ export function useCanvasDrag(
   // ── v3：原生触摸监听 —— 真机上把滚动手势抢过来（见文件头"触摸怎么把滚动抢过来"）──
   /**
    * 两个监听器**故意只挂一次**（`[]`）：块在列表里被 React 复用（keyed DOM 节点不重建），
-   * 挂一次就够；一旦带上依赖，每次渲染都要拆挂一遍，反而可能在拖动中途把监听摘掉。
+   * 挂一次就够；一旦带上依赖，每次渲染都要拆挂一遍 —— 而拖动过程中 onMoveTo 会逐帧
+   * 触发父组件重渲，等于每帧做两次 DOM 监听增删，反而可能在拖动中途把监听摘掉。
    */
   useEffect(() => {
     const el = blockElRef.current;

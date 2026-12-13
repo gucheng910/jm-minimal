@@ -38,6 +38,21 @@ export function springSettled(s: SpringState, target: number, posEps = 0.5, velE
   return Math.abs(s.x - target) <= posEps && Math.abs(s.v) <= velEps;
 }
 
+/**
+ * 系统「减少动态效果」。
+ *
+ * CSS 侧已经双向覆盖（index.css 里 4 条 prefers-reduced-motion），但**弹簧与逐帧写 scrollTop
+ * 的翻页不经过 CSS**：前庭敏感用户开了系统开关之后，阅读器翻页仍然是一段 240ms 的整屏滚动
+ * —— 这是最晕的一类。所有 animateSpring 的调用方（下拉刷新回弹、步进翻页）在此一次性生效。
+ */
+export function prefersReducedMotion(): boolean {
+  try {
+    return typeof window !== "undefined"
+      && typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  } catch { return false; }
+}
+
 export interface SpringAnimation {
   /** 立即取消（不再回调 onUpdate；已写出的中间值停留在画面上，由调用方决定怎么收尾） */
   cancel: () => void;
@@ -45,6 +60,7 @@ export interface SpringAnimation {
 
 /**
  * 从 from 弹簧到 to：每帧 onUpdate(当前值)，收敛后精确写 to 并回调 onComplete。
+ * initialVelocity 给定初速度（px/s）：手势/惯性滚动接续的动画应带速度出发，从静止起步必然发僵。
  * 返回取消函数；重复调用方应先取消上一个（本函数不排队）。
  */
 export function animateSpring(opts: {
@@ -52,12 +68,20 @@ export function animateSpring(opts: {
   to: number;
   stiffness?: number;
   damping?: number;
+  /** 初速度（与位置同单位/秒）；不给则从静止出发 */
+  initialVelocity?: number;
   onUpdate: (x: number) => void;
   onComplete?: () => void;
 }): SpringAnimation {
   const stiffness = opts.stiffness ?? 170;
   const damping = opts.damping ?? 24;
-  let state: SpringState = { x: opts.from, v: 0 };
+  // 减少动态效果：直接把终值写出去，不排队、不占帧
+  if (prefersReducedMotion()) {
+    opts.onUpdate(opts.to);
+    opts.onComplete?.();
+    return { cancel: () => { /* 已瞬时完成，无需取消 */ } };
+  }
+  let state: SpringState = { x: opts.from, v: opts.initialVelocity ?? 0 };
   let raf = 0;
   let last = performance.now();
   let dead = false;

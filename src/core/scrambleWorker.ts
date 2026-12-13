@@ -18,7 +18,23 @@
  */
 import { ctx2d, drawSlices, SEAM_VISIBLE_SCORE, smoothSeams } from "./seamPixels";
 import type { SeamFixInfo } from "./seamPixels";
-import { fetchWithTimeout } from "./fetchTimeout";
+import { fetchBlobWithTimeout } from "./fetchTimeout";
+import { BlobCache } from "./blobCache";
+
+/** 去条纹的像素上限（32MP）：超大长条页（合法形态）整帧回读要数百 MB，超限只重排不修复 */
+const REPAIR_MAX_PIXELS = 32_000_000;
+/** 融合取字节的预算：必须小于主线程的 12s 总判负（fetch+blob 全程计入），留解码余量 */
+const FUSED_FETCH_TIMEOUT_MS = 9000;
+/**
+ * 融合原始字节的内存缓存（16MB ≈ 130 页，实测一页 119,908 B）。
+ *
+ * 窗口化渲染会把滚出窗口的页卸载，回翻时重新挂载 → 旧实现重新 fetch 一次。
+ * 图床给的是 `public, max-age=315360000`，HTTP 缓存多数时候能兜住，但 WebView 磁盘缓存
+ * 会被系统清、切源后缓存键也全变；而「刚看过的那几页」是最不该再等一次网络的。
+ * 命中的另一好处：去条纹第二遍（repair=true）也要重新取同一份字节 —— 现在零网络。
+ */
+const FUSED_BLOB_CACHE_BYTES = 16 * 1024 * 1024;
+const fusedBlobs = new BlobCache(FUSED_BLOB_CACHE_BYTES);
 
 export interface ScrambleJob {
   id: number;
@@ -81,7 +97,7 @@ scope.onmessage = (e: MessageEvent<ScrambleWorkerJob>) => {
 
     const bands: SeamFixInfo[] = [];
     let fixed = 0;
-    if (job.repair && job.parts >= 2) {
+    if (job.repair && job.parts >= 2 && job.w * job.h <= REPAIR_MAX_PIXELS) {
       fixed = smoothSeams(canvas, job.parts, job.threshold ?? SEAM_VISIBLE_SCORE, (info) => { bands.push(info); });
     }
     const out = canvas.transferToImageBitmap();
@@ -101,12 +117,18 @@ scope.onmessage = (e: MessageEvent<ScrambleWorkerJob>) => {
 async function handleFused(job: FusedJob): Promise<void> {
   const { id } = job;
   try {
-    const res = await fetchWithTimeout(job.url, { credentials: "omit", mode: "cors" }, 20000);
-    if (!res.ok) {
-      scope.postMessage({ id, ok: false, fixed: 0, bands: [], errorKind: "http", error: "http " + res.status });
-      return;
+    // 先查内存缓存：回翻 / 二遍修复同一页时不再走网络（字节只有 ~117KB，留着很便宜）
+    let blob = fusedBlobs.get(job.url);
+    if (!blob) {
+      // 正文连同响应头一起计入预算（原先 res.blob() 无超时，涓流时 Worker 永不回音）
+      const res = await fetchBlobWithTimeout(job.url, { credentials: "omit", mode: "cors" }, FUSED_FETCH_TIMEOUT_MS);
+      if (!res.ok) {
+        scope.postMessage({ id, ok: false, fixed: 0, bands: [], errorKind: "http", error: "http " + res.status });
+        return;
+      }
+      blob = res.blob;
+      fusedBlobs.set(job.url, blob);
     }
-    const blob = await res.blob();
     const bmp = await createImageBitmap(blob);
     const canvas = new OffscreenCanvas(bmp.width, bmp.height);
     const ctx = ctx2d(canvas);
@@ -115,10 +137,11 @@ async function handleFused(job: FusedJob): Promise<void> {
       throw new Error("OffscreenCanvas 没有 2d 上下文");
     }
     drawSlices(ctx, bmp, bmp.width, bmp.height, job.parts);
+    const bmpPixels = bmp.width * bmp.height;
     try { bmp.close(); } catch { /* ignore */ }
     const bands: SeamFixInfo[] = [];
     let fixed = 0;
-    if (job.repair && job.parts >= 2) {
+    if (job.repair && job.parts >= 2 && bmpPixels <= REPAIR_MAX_PIXELS) {
       fixed = smoothSeams(canvas, job.parts, job.threshold ?? SEAM_VISIBLE_SCORE, (info) => { bands.push(info); });
     }
     const out = canvas.transferToImageBitmap();

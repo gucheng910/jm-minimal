@@ -12,7 +12,7 @@ import { popSheetLock, pushSheetLock } from "./core/uiLocks";
 // 外壳走 ui/blocks 的 Sheet，弹体各自独立成组件。Reader 这边只留状态与调用。
 import { ReaderCacheSheet, ReaderChapterSheet, ReaderSettingsSheet, ReaderSourceSheet } from "./ui/sheets";
 import LottieLoader from "./ui/LottieLoader";
-import { measureImages, pickFastestSource, type SpeedItem } from "./core/speed";
+import { measureImagesSmart, pickFastestSource, type SpeedItem } from "./core/speed";
 import { loadChromeLayout, saveChromeLayout, toggleChromeUnit, visibleChromeUnits } from "./core/chromeLayout";
 import type { ChromeLayoutConfig } from "./core/chromeLayout";
 import { READER_AUTOHIDE_MS, applyReaderStyle, clearReaderStyle, loadReaderStyle } from "./core/readerStyle";
@@ -22,10 +22,10 @@ import { READER_STATUS_UNITS, READER_TOOL_UNITS, READER_TOP_UNITS, renderChromeU
 import type { ReaderStatusCtx, ReaderToolCtx, ReaderTopCtx } from "./ui/chrome/units";
 import { pushToast } from "./ui/toast";
 import { deseaOn, makeCanvas, needsUnscramble, pageNameOf, pageNeedsUnscramble, scrambleSliceCount, SEAM_VISIBLE_SCORE, setDeseam } from "./core/scramble";
-import { decodeFusedPage, fusedHostBlocked, offloadAvailable, paintScrambled, shutdownScrambleWorker, type PaintResult } from "./core/scrambleOffload";
+import { cancelFused, decodeFusedPage, fusedHostBlocked, offloadAvailable, paintScrambled, releaseScrambleWorker, retainScrambleWorker, type PaintResult } from "./core/scrambleOffload";
 import { resolveReaderScrollHost, scrollByHost, scrollToTopOf, scrollTopOf } from "./core/scrollHost";
-import { animateSpring, type SpringAnimation } from "./core/spring";
-import { chapterEstimate, pageWindow, ratioPct } from "./core/readerWindow";
+import { prefersReducedMotion, type SpringAnimation } from "./core/spring";
+import { chapterEstimate, pageWindow, prefetchOrder, ratioPct, windowCounts, type ScrollDir } from "./core/readerWindow";
 import { NO_SEAM, UI_KEYS } from "./core/constants";
 import { isLowFx } from "./core/lowfx";
 import type { ReadPage } from "./core/types";
@@ -38,9 +38,19 @@ type ReaderMode = "continuous" | "single";
 const MODE_KEY = UI_KEYS.readerMode;
 
 /** 翻页预取页数（非低配机）；低配机由 isLowFx() 降到 1 页 */
-const PRELOAD_AHEAD_PAGES = 4; // 预加载前探（fetch+decode）：慢网下给追赶留余量，见 WINDOW_AHEAD
+const PRELOAD_AHEAD_PAGES = 6; // 预加载前探（fetch+decode）：慢网下给追赶留余量
+/**
+ * 预取的**反方向**名额（最多再取几页）。
+ *
+ * 旧实现固定 [current-1, current+1..+6]：往下的主动预取有 6 页、往上只有 1 页。
+ * 可 <img> 的懒加载只提前约 1~2 屏（4G 下 1250px），快滑回翻时上面的图根本还没开始取 ——
+ * 这就是「翻到后面再往上翻，前面的内容加载不出来」的另一半来源。
+ * 现在**两个方向都主动预取**，名额随滚动方向对调（见下面的 ahead/behind 计算）。
+ * 不能给太多：预取的 Image 持有解码后的位图（一页 1200×1800 ≈ 8.6MB）。
+ */
+const PRELOAD_BACK_PAGES = 2;
 /** 预取防抖：停下翻页 60ms 后再发请求（原来是 180ms，快速连翻时等于没预取） */
-const PRELOAD_DEBOUNCE_MS = 60;
+const PRELOAD_DEBOUNCE_MS = 120; // 预加载节流间隔（距上次执行不足这个值时排尾巴，见预加载 effect）
 
 /**
  * 连续模式的**窗口化渲染**：只有视口附近的这些页真正挂载 `<figure>`+`<img>`，
@@ -56,10 +66,9 @@ const PRELOAD_DEBOUNCE_MS = 60;
  * 取值权衡：一屏约放得下 1.5~2 页 → 前 4 页 ≈ 提前两屏开始解码，够一次普通手势滑动；
  * 后 2 页让"往回翻一点"不必重新解码。低配机（isLowFx）再砍一半，别和主线程抢解码。
  */
-const WINDOW_AHEAD = 6; // 前探 4→6：快滑时窗口前沿不被追上（追上就是占位盒伸缩跳动），低配档不变
-const WINDOW_BEHIND = 3; // 后留 2→3：回翻一屏内不重挂、不闪
-const WINDOW_AHEAD_LOW = 2;
-const WINDOW_BEHIND_LOW = 1;
+// 前后名额不再写死：它现在**跟着滚动方向变**（往下 6/3、往上 3/6、停稳 5/4，低配减半），
+// 数据层在 core/readerWindow 的 windowCounts（有单测）。总名额与改造前同量级，内存不涨。
+// 旧实现固定 6/3 —— 往上翻时「下一屏」在上侧，只有 3 页余量，一快就被占位盒追上。
 
 interface Props {
   albumId: number | string;
@@ -142,6 +151,8 @@ const PAGE_RETRY_DELAYS = [700, 1500, 3000, 8000, 20000];
  * 还得让用户一页一页手点（原来连一次重试都没有，只能整本换源）。
  */
 const PAGE_RETRY_SLOW_MS = 30000;
+/** 页图挂起看门狗阈值：连接挂死时 img 既不 load 也不 error，超时按失败走同一条退避重试链 */
+const PAGE_STALL_MS = 15000;
 /** 快速 5 次 + 慢速 8 次（≈4 分钟）后彻底放弃，避免死图床一直空跑 */
 const PAGE_RETRY_MAX = PAGE_RETRY_DELAYS.length + 8;
 /** 同一话内累计这么多页彻底失败就自动换源一次 */
@@ -288,11 +299,23 @@ function enqueueSeam(cv: HTMLCanvasElement): void {
  */
 /** 融合页的二遍修复：让 Worker 整趟重取字节并顺带修复，回传位图贴回同一画布（尺寸不变） */
 async function repairFusedSeam(cv: HTMLCanvasElement, task: SeamTask): Promise<PaintResult> {
-  const fused = await decodeFusedPage(task.fusedSrc as string, task.parts, true, SEAM_VISIBLE_SCORE).catch(() => null);
+  /**
+   * 二遍修复是画质活：分数给一个大常数，让它在优先级队列里**永远排在读者正要看的页后面**
+   * （否则滑过一屏时几页修复的 smoothSeams 会挡住真正要出图的那几页）。
+   * key 与首遍不同：两者是不同的计算，不能共用去重表里的同一个 Promise。
+   */
+  const fused = await decodeFusedPage(task.fusedSrc as string, task.parts, true, SEAM_VISIBLE_SCORE, {
+    key: "fused-repair:" + task.fusedSrc,
+    score: () => 1000,
+  }).catch(() => null);
   if (!fused) return { ok: false, fixed: 0, bands: [], offloaded: true };
   const ctx = cv.getContext("2d");
   if (!ctx) { try { fused.bitmap.close(); } catch { /* ignore */ } return { ok: false, fixed: 0, bands: [], offloaded: true }; }
-  ctx.drawImage(fused.bitmap, 0, 0);
+  /**
+   * 按**目标画布尺寸**贴：主线程画布已按显示盒分配（见 ReaderFusedPage 的首遍 effect），
+   * 这里若按位图原始尺寸贴，只会画进左上角一块（看起来像"修复把图裁了"）。
+   */
+  ctx.drawImage(fused.bitmap, 0, 0, cv.width, cv.height);
   try { fused.bitmap.close(); } catch { /* ignore */ }
   return { ok: true, fixed: fused.fixed, bands: fused.bands, offloaded: true };
 }
@@ -408,6 +431,11 @@ function applyScramble(img: HTMLImageElement, albumId: number | string, scramble
       seamTasks.set(canvas, { pageName, parts, img });
       const obs = ensureSeamObserver();
       if (obs) obs.observe(canvas); else enqueueSeam(canvas);
+    })
+    .catch(() => {
+      // 同步降级路径遇污染画布时 paintScrambled 会 reject（SecurityError）：
+      // 已插入的隐藏 canvas 必须摘掉，否则残留在 figure 里累积（2026-12-12 审查）
+      canvas.remove();
     });
 }
 
@@ -421,6 +449,65 @@ function applyScramble(img: HTMLImageElement, albumId: number | string, scramble
 function hhmm(d: Date = new Date()): string {
   const two = (n: number) => (n < 10 ? "0" + n : String(n));
   return two(d.getHours()) + ":" + two(d.getMinutes());
+}
+
+/**
+ * 页图挂起看门狗：连接挂死时 <img> 既不 load 也不 error，永远停在骨架。
+ * 每 3s 巡查一次：超过 PAGE_STALL_MS 仍无尺寸就按失败走同一条退避重试链。
+ * 重试是命令式改 src（retryN 在 dataset 里递增、prop 不变），故以 dataset.retryN
+ * 的变化作为「新一轮加载开始」的信号重新计时——旧实现只装一次（effect 依赖 [src]），
+ * 第一跳之后的重试再挂死就无人发现（2026-12-12 审查）。
+ * active=false 时不巡查（单页融合页未在场、窗口外占位页等）。
+ */
+function useImgStallWatchdog(
+  imRef: { current: HTMLImageElement | null },
+  onError: (e: React.SyntheticEvent<HTMLImageElement>) => void,
+  armKey: string | number,
+  active = true
+): void {
+  const errRef = useRef(onError);
+  errRef.current = onError;
+  useEffect(() => {
+    if (!active) return;
+    let lastN = -1;
+    let changedAt = Date.now();
+    let firedN = -1;
+    const tick = () => {
+      const im = imRef.current;
+      if (!im || !im.isConnected) return;
+      if (im.complete && im.naturalWidth > 0) { window.clearInterval(t); return; }
+      const n = Number(im.dataset.retryN || "0");
+      if (n !== lastN) { lastN = n; changedAt = Date.now(); }
+      /**
+       * 🚨 `currentSrc` 为空 = 浏览器**还没开始取这张图**（连续模式窗口前探了 6 页，
+       * 而 <img> 是 loading="lazy"：视口下方那几页此刻 complete=false / naturalWidth=0，
+       * 与"连接挂死"长得一模一样）。不排除它们的话，"停在某一页读 1.5 分钟"这种
+       * 完全正常的阅读节奏会把下方 6 页全部判成挂死：
+       *   假失败遮罩 → noteImageResult(host,false) 污染图床健康分 → 累计 3 页后
+       *   自动换源 → commitRestage 里 setCurrent(1)，阅读位置被打回第 1 页。
+       * 顺手也保住了 crossorigin（第一次误报就会 removeAttribute("crossorigin") 强制重来，
+       * 那之后这张图的 canvas 变污染，去条纹会静默失效）。
+       * 每轮把计时基准往后推，于是它真正开始取图时能拿到完整的 15s。
+       */
+      if (!im.currentSrc) { changedAt = Date.now(); return; }
+      if (Date.now() - changedAt < PAGE_STALL_MS) return;
+      if (firedN === n) return;
+      firedN = n;
+      errRef.current({ currentTarget: im } as unknown as React.SyntheticEvent<HTMLImageElement>);
+    };
+    const t = window.setInterval(tick, 3000);
+    /**
+     * 切后台回来时 `Date.now()` 会跳变一大段：所有已布防的页会在同一秒里集体超过 15s 阈值，
+     * 于是"锁屏 15 秒回来"= 整屏假失败 + 自动换源。恢复可见时把基准重置一次即可
+     * 等价于"这 15s 从恢复那一刻重新算"。
+     */
+    const onVis = () => { if (document.visibilityState === "visible") changedAt = Date.now(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [active, armKey, imRef]);
 }
 
 /**
@@ -452,11 +539,19 @@ const ReaderPageView = memo(function ReaderPageView({ page, ar, src, name, known
   onError: (e: React.SyntheticEvent<HTMLImageElement>) => void;
   onRetry: (im: HTMLImageElement | null) => void;
 }) {
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  // 挂起看门狗：共用 useImgStallWatchdog（重试后重新计时，见其注释）
+  useImgStallWatchdog(imgRef, onError, src);
+  // 卸载时把本页画布从 seam 观察者摘掉：否则观察者强引用已脱离文档的 canvas 只增不减（长章节累积上千）
+  useEffect(() => () => {
+    const cv = imgRef.current?.parentElement?.querySelector("canvas.scramble-canvas");
+    if (cv) seamObserver?.unobserve(cv as HTMLCanvasElement);
+  }, []);
   return (
     <figure className="jm-figure" id={"jm-pg-" + page} data-page={page}
       data-known={known ? "1" : undefined}
       style={{ "--jm-ar": ar + "%" } as CSSProperties}>
-      <img className="jm-page" data-page={page} src={src} alt={name} crossOrigin="anonymous"
+      <img ref={imgRef} className="jm-page" data-page={page} src={src} alt={name} crossOrigin="anonymous"
         loading="lazy" decoding="async" draggable={false}
         onLoad={(e) => { onLoad(e.currentTarget); }}
         onError={onError} />
@@ -487,53 +582,115 @@ const ReaderFusedPage = memo(function ReaderFusedPage(props: {
   single?: boolean;
   /** 单页模式方向（next/prev/none）：透传给 wrap 的 data-dir，none 时不渲染属性走纯淡入 */
   dirAttr?: string;
+  /** 取图优先级打分（离当前页多远）：越小越先发车，见 core/scrambleOffload 的优先级队列 */
+  pageScore?: (page: number) => number;
   onReady: (page: number, w: number, h: number, src: string, el: HTMLElement) => void;
   onLoad: (im: HTMLImageElement) => void;
   onError: (e: React.SyntheticEvent<HTMLImageElement>) => void;
   onRetry: (im: HTMLImageElement | null) => void;
 }) {
-  const { page, ar, src, name, known, parts, repairOn, single, dirAttr, onLoad, onError, onRetry } = props;
+  const { page, ar, src, name, known, parts, repairOn, single, dirAttr, pageScore, onLoad, onError, onRetry } = props;
   const readyRef = useRef(props.onReady);
   readyRef.current = props.onReady;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rawRef = useRef<ImageBitmap | null>(null);
+  const fbImgRef = useRef<HTMLImageElement | null>(null);
   const [useImg, setUseImg] = useState(false);
+  // 融合失败回落的普通 <img>（单页）同样要挂起看门狗（回落页最容易出现「半天不出图」）
+  useImgStallWatchdog(fbImgRef, onError, src, useImg && !!single);
 
   // 首遍：只重组不修复（与 <img> 路同一节奏），就绪收尾后把画布交给 seam 观察器排队二遍修复
   useEffect(() => {
     if (useImg) return;
     let alive = true;
+    const reqKey = "fused:" + src;
     void (async () => {
-      const fused = await decodeFusedPage(src, parts, false).catch(() => null);
+      const fused = await decodeFusedPage(src, parts, false, undefined, {
+        key: reqKey,
+        score: pageScore ? () => pageScore(page) : undefined,
+      }).catch(() => null);
       if (!alive) { try { fused?.bitmap.close(); } catch { /* ignore */ } return; }
       const cv = canvasRef.current;
       if (!fused || !cv) { setUseImg(true); return; }
-      rawRef.current?.close();
-      rawRef.current = fused.bitmap;
-      cv.width = fused.bitmap.width;
-      cv.height = fused.bitmap.height;
+      const srcW = fused.bitmap.width;
+      const srcH = fused.bitmap.height;
+      /**
+       * 🚨 画布按**显示盒**分配，不按原图分辨率（2026-12-12 复审）。
+       *
+       * 原实现 `cv.width = bitmap.width`：一张 1200×1800 的页在 CSS 宽 390 的屏上就是
+       * 8.6MB 的画布像素存储，而窗口常驻 10 页（前 6 后 3）→ 86MB；再叠上 rawRef 留一份
+       * → 170MB，加 Worker 侧瞬时 ≈ 250MB。Android WebView 渲染进程 256~512MB 就开始回收，
+       * 这正是"读长章节久了白屏/被杀"的直接原因。而列表封面早就按显示盒解码了
+       * （AlbumCard 的"解到显示盒 × dpr 封顶 2"）—— 这里只是漏掉了同一条纪律。
+       *
+       * 显示宽拿不到（还没布局）时**不降采样**：宁可多占内存，也不能画成一块糊图。
+       */
+      const boxEl = cv.parentElement;
+      const cssW = (boxEl ? boxEl.clientWidth : 0) || cv.clientWidth || 0;
+      const dpr = Math.min(2, Math.max(1, typeof devicePixelRatio === "number" ? devicePixelRatio : 1));
+      const outW = cssW > 0 ? Math.min(srcW, Math.max(1, Math.round(cssW * dpr))) : srcW;
+      const outH = outW === srcW ? srcH : Math.max(1, Math.round((srcH * outW) / srcW));
+      cv.width = outW;
+      cv.height = outH;
       const ctx = cv.getContext("2d");
-      if (!ctx) { setUseImg(true); return; }
-      ctx.drawImage(fused.bitmap, 0, 0);
-      readyRef.current(page, fused.bitmap.width, fused.bitmap.height, src, cv);
+      if (!ctx) { try { fused.bitmap.close(); } catch { /* ignore */ } setUseImg(true); return; }
+      ctx.drawImage(fused.bitmap, 0, 0, outW, outH);
+      /**
+       * 未修复位图（供"关掉去条纹立刻对照原图"）也存**降采样副本**：否则 10 页各留一张
+       * 全分辨率位图 = 86MB，降采样的收益全被它吃掉。resize 选项在个别内核上不支持 ——
+       * 失败就退回原图，只是内存与改造前一样（不会画错，下面贴图带目标尺寸）。
+       */
+      let rawSmall: ImageBitmap | null = null;
+      if (outW < srcW) {
+        try { rawSmall = await createImageBitmap(fused.bitmap, { resizeWidth: outW, resizeHeight: outH }); }
+        catch { rawSmall = null; }
+        if (!alive) {
+          try { rawSmall?.close(); } catch { /* ignore */ }
+          try { fused.bitmap.close(); } catch { /* ignore */ }
+          return;
+        }
+      }
+      rawRef.current?.close();
+      rawRef.current = rawSmall || fused.bitmap;
+      if (rawSmall) { try { fused.bitmap.close(); } catch { /* ignore */ } }
+      // 比例学习仍用**原图**尺寸：那是"这一页真实宽高比"的唯一真相源（不该随 dpr / 机型变化）
+      readyRef.current(page, srcW, srcH, src, cv);
       if (!NO_SEAM) {
         seamTasks.set(cv, { pageName: name, parts, fusedSrc: src });
         const obs = ensureSeamObserver();
         if (obs) obs.observe(cv); else enqueueSeam(cv);
       }
-    })();
-    return () => { alive = false; };
-  }, [src, parts, name, page, useImg]);
+    })().catch((err) => {
+      /**
+       * 画布/位图异常（真机见过「image source is detached」：位图在绘制前被别处 close 了）：
+       * 回落 <img> 老路，绝不让它变成未捕获的 Promise —— 那会在屏上弹一条红色「Promise错误」。
+       */
+      jlog("fused page failed: " + String(err).slice(0, 90));
+      if (alive) setUseImg(true);
+    });
+    return () => {
+      alive = false;
+      /**
+       * 页被卸出窗口（或本组件重跑）= 读者已经看不见它了：还在**排队**的那条立刻取消，
+       * 别让它继续占着 3 个并发位之一、把真正要看的那几页挡在后面。
+       * 在途的不打断（最多 3 条，成本有限），见 core/scrambleOffload.cancelFused 的注释。
+       */
+      cancelFused(reqKey);
+    };
+  }, [src, parts, name, page, useImg, pageScore]);
 
   // 去条纹开关切换：关 → 用留存的未修复位图重画（零网络）；开且还没修过 → 重新入队修复
   useEffect(() => {
+    if (NO_SEAM) return; // NO_SEAM 包里整条 seam 链必须摇干净（check-bundle 校验）
     const cv = canvasRef.current;
     const raw = rawRef.current;
     if (!cv || !raw || useImg) return;
     if (!repairOn) {
       if (cv.dataset.seamRepaired === "1") {
         const ctx = cv.getContext("2d");
-        if (ctx) ctx.drawImage(raw, 0, 0);
+        // raw 可能是降采样副本，也可能是全分辨率原图（resize 不支持的降级路径）：
+        // 一律按目标画布尺寸贴 —— 不带尺寸会在小画布上裁切掉右下角。
+        if (ctx) ctx.drawImage(raw, 0, 0, cv.width, cv.height);
         delete cv.dataset.seamRepaired;
       }
       return;
@@ -543,14 +700,17 @@ const ReaderFusedPage = memo(function ReaderFusedPage(props: {
     }
   }, [repairOn, useImg]);
 
-  useEffect(() => () => { rawRef.current?.close(); rawRef.current = null; }, []);
+  useEffect(() => () => {
+    rawRef.current?.close(); rawRef.current = null;
+    if (canvasRef.current) seamObserver?.unobserve(canvasRef.current);
+  }, []);
 
   if (useImg) {
     if (single) {
       return (
         <div className="jm-single-wrap" data-dir={dirAttr}>
           <span className="loading-spinner" aria-hidden="true" />
-          <img className="jm-single" src={src} alt={name} crossOrigin="anonymous" loading="lazy" decoding="async"
+          <img ref={fbImgRef} className="jm-single" src={src} alt={name} crossOrigin="anonymous" loading="lazy" decoding="async"
             onLoad={(e) => { onLoad(e.currentTarget); }}
             onError={onError} />
           <button type="button" className="jm-retry" onClick={(e) => {
@@ -585,6 +745,8 @@ export default function ReaderPanel({
 }: Props) {
   // —— 阅读器内换话：本组件自己维护「当前话」覆盖值，不打断父级的页面栈 ——
   const [override, setOverride] = useState<{ id: string; pages: ReadPage[]; scrambleId?: number | string; label: string; sort?: number } | null>(null);
+  /** 阅读器挂载时刻（真机排障用）：页面 ready 的相对耗时 = 网络+解码+去条纹的合计 */
+  const openPerfRef = useRef(typeof performance !== "undefined" ? performance.now() : 0);
   const albumId = override ? override.id : albumIdProp;
   const pages = override ? override.pages : pagesProp;
   const scrambleId = override ? override.scrambleId : scrambleIdProp;
@@ -643,6 +805,24 @@ export default function ReaderPanel({
   const [sourceBusy, setSourceBusy] = useState<string | null>(null);
   /** 测速代际：关闭弹窗就 +1，让在途的测速结果作废（不再切源、不再刷新列表） */
   const speedGenRef = useRef(0);
+  /**
+   * 切章/换源提交代际（2026-12-12 审查）：每个 await 回来先验代际才提交，
+   * 卸载时 +1 作废一切在途操作；busy 的 state 守卫在连点时读到旧值可双开，
+   * 故另加同步 ref 守卫（与 state 并行，ref 先行）。
+   */
+  const stageGenRef = useRef(0);
+  const switchBusyRef = useRef(false);
+  const sourceBusyRef = useRef(false);
+  const testingRef = useRef(false);
+  const cacheBusyRef = useRef(false);
+  /** 自愈测速的延时定时器句柄（卸载时清掉，否则退出后还会拉起测速并全局换源） */
+  const healTimerRef = useRef(0);
+  /** 浮标拖动的 pointerId 守卫：第二根手指不许覆写在途拖动状态 */
+  const railPointerIdRef = useRef<number | null>(null);
+  /** 单页模式普通 <img> 的 ref（挂起看门狗用） */
+  const singleImgRef = useRef<HTMLImageElement | null>(null);
+  /** refreshCached 代际：异步扫描回来后若已切书/切话，旧结果不落盘 */
+  const cachedGenRef = useRef(0);
 
   const [mode, setMode] = useState<ReaderMode>(() => {
     const saved = localStorage.getItem(MODE_KEY);
@@ -676,6 +856,12 @@ export default function ReaderPanel({
   const lastScrollAtRef = useRef(0);
   /** 滚动中被推迟的估算刷新定时器句柄（停稳后统一刷，刷时走 keepAnchor 补偿） */
   const estimateFlushTimerRef = useRef(0);
+  /** 滚动速度（px/s，帧间平滑）：窗口前探与翻页弹簧初速度共用 */
+  const scrollVelRef = useRef(0);
+  /** 滚动方向（粘滞 -1 上 / 0 停稳 / 1 下）：窗口名额与预取顺序按它分配 */
+  const scrollDirRef = useRef<ScrollDir>(0);
+  const scrollLastStRef = useRef(0);
+  const scrollLastTRef = useRef(0);
   /** 当前页检测函数：骨架→内容切换会改变高度，切完要重算一次，避免计数停在旧值 */
   const recomputeRef = useRef<(() => void) | null>(null);
   const recomputeRafRef = useRef(0);
@@ -737,7 +923,22 @@ export default function ReaderPanel({
   // 之前 jm:deseam 只发不收（半截契约），按钮态与真值一旦分头修改就会不一致。
   useEffect(() => on("jm:deseam", (v) => setDeseamState(Boolean(v))), []);
   const currentRef = useRef(1);
-  /** 已预取（并正在解码）的前方页：键是页码，翻过去即释放 */
+  /**
+   * 一页的取图优先级（越小越先发车）：离当前页越近越先；同距离时**行进方向**那侧先。
+   * 交给 ReaderFusedPage 的 decodeFusedPage（见 core/scrambleOffload 的实时优先级队列）——
+   * 旧实现是先进先出，读者往回翻时新挂载的页只能排在几十个「已经翻过去」的页后面。
+   * 用 useCallback([]) 保持稳定引用：转给 memo 组件的 prop 每次换新会让 memo 失效。
+   */
+  const pageScore = useCallback((page: number) => {
+    const d = page - currentRef.current;
+    const dir = scrollDirRef.current;
+    const far = Math.abs(d);
+    // 反向那侧同距离时让 0.5 分：回头的一瞬间，用户真正要看的那几页先取
+    if (dir > 0 && d < 0) return far + 0.5;
+    if (dir < 0 && d > 0) return far + 0.5;
+    return far;
+  }, []);
+  /** 已预取（并正在解码）的相邻页：键是页码，翻过去即释放 */
   const preloadRef = useRef<Map<number, HTMLImageElement>>(new Map());
   /**
    * 窗口化之后页会反复挂载/卸载，传给 memo 页的回调必须是**稳定引用**
@@ -777,12 +978,16 @@ export default function ReaderPanel({
    */
   const bookId = bookMeta?.bookId || "";
   const refreshCached = useCallback(async () => {
+    const gen = ++cachedGenRef.current;
     // 只扫「本书的话 + 当前话」：阅读器切话、开缓存弹窗都只关心自己这本书，
     // 全库扫描在老机型上要遍历整机所有 cache（几十秒级的等待就是这么来的）
     const metas = bookId ? await listChapters(bookId) : [];
+    if (gen !== cachedGenRef.current) return; // 期间已切书/切话：旧扫描结果作废，不串话
     const ids = metas.map((c) => String(c.chapterId));
     if (albumId) ids.push(String(albumId));
-    setCachedIds(await scanCachedChapters(ids));
+    const scanned = await scanCachedChapters(ids);
+    if (gen !== cachedGenRef.current) return;
+    setCachedIds(scanned);
     if (bookId) setChapterMetas(metas);
   }, [bookId, albumId]);
 
@@ -859,35 +1064,61 @@ export default function ReaderPanel({
    * 往下翻 → 后面补挂、前面卸载；往上翻反之。跳页（浮标/输入页码）同样走 current，
    * 目标页会立刻进入窗口，`#jm-pg-N` 的占位盒在跳转前就已经在 DOM 里，scrollIntoView 不受影响。
    */
+  // 窗口中心助推：快滑时把渲染窗口往滚动方向多探两页（被占位盒追上=真页与占位互换、画面跳动）
+  const [winBoost, setWinBoost] = useState(0);
+  /** 滚动方向（粘滞）：窗口的「前探名额」要跟着旅客走，见 core/readerWindow.windowCounts */
+  const [winDir, setWinDir] = useState<ScrollDir>(0);
   const [winFrom, winTo] = useMemo(() => {
     const n = pageUrls.length;
     if (n === 0) return [0, -1] as [number, number];
     let idx = pageUrls.findIndex((p) => Number(p.page) === current);
     if (idx < 0) idx = 0;
-    const low = isLowFx();
-    const ahead = low ? WINDOW_AHEAD_LOW : WINDOW_AHEAD;
-    const behind = low ? WINDOW_BEHIND_LOW : WINDOW_BEHIND;
-    const w = pageWindow(idx, n, ahead, behind);
+    idx = Math.min(n - 1, Math.max(0, idx + winBoost));
+    const counts = windowCounts(winDir, isLowFx());
+    const w = pageWindow(idx, n, counts.ahead, counts.behind);
     return [w.from, w.to] as [number, number];
-  }, [pageUrls, current]);
+  }, [pageUrls, current, winBoost, winDir]);
 
   useEffect(() => { localStorage.setItem(MODE_KEY, mode); }, [mode]);
 
-  // 翻页预解码：防抖后提前加载并解码相邻 N 页（单页/连续均生效）。
-  // 原来只预取 1 页、防抖 180ms：正文图实测 110~120KB，移动网络下单张几百毫秒，
-  // 也就是**翻页几乎必然要等**（读者感知的"卡"主要在翻页瞬间，不在首页）。
-  // 预取张数按机型分档：低配机（isLowFx）只取 1 页，别和主线程抢解码。
-  // 持有的 Image 只保留"仍在前方"的那几页，翻过去的当帧释放（一张解码后 1~2MB）。
+  // 翻页预解码：节流后提前**取+解码**当前页两侧的相邻页（单页/连续均生效）。
+  // 正文图实测 119,908 B（2026-12-12 打点），移动网络下单张几百毫秒 —— 翻页几乎必然要等。
+  //
+  // 旧实现的取法：`[current-1, current+1..current+6]` —— 往下有 6 页主动预取、往上只有 1 页。
+  // 而 <img> 的懒加载只提前约 1~2 屏，快滑回翻时上面的图根本还没开始取，于是「往上翻加载不出来」。
+  // 现在两个方向都取，顺序由 prefetchOrder 按滚动方向排（行进方向先、由近到远）。
+  // 张数按机型分档：低配机只取 1+1 页，别和主线程抢解码。
+  // 持有的 Image 只保留仍在窗口附近的页，翻过去的当帧释放（一张解码后 8.6MB）。
+  const preloadTimerRef = useRef(0);
+  const preloadLastRef = useRef(0);
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      const ahead = isLowFx() ? 1 : PRELOAD_AHEAD_PAGES;
+    // 节流而非防抖：老实现每翻一页就把防抖定时器清掉重排，快滑时 current 连续变化、预加载被无限推迟，停稳时前方反而空白。
+    // 改「距上次执行满间隔立刻执行、否则排一个尾巴」：连滑时以恒定节奏向前探，松手后尾巴再补一轮。
+    const run = () => {
+      const low = isLowFx();
+      const dir = scrollDirRef.current;
+      // 名额跟着行进方向对调：往哪边翻，哪边就是「下一屏」，由近到远先取
+      const fwd = low ? 1 : PRELOAD_AHEAD_PAGES;
+      const back = low ? 1 : PRELOAD_BACK_PAGES;
+      const ahead = dir < 0 ? back : fwd;
+      const behind = dir < 0 ? fwd : back;
       const keep = new Map<number, HTMLImageElement>();
-      for (let k = 1; k <= ahead; k++) {
-        const pageNo = current + k;
-        const next = pageUrls.find((p) => Number(p.page) === pageNo);
-        if (!next) break;
+      const byNo = new Map<number, ReadPage>();
+      for (const p of pageUrls) byNo.set(Number(p.page), p);
+      // 页码按 1..pageUrls.length 连续编号；prefetchOrder 会丢掉越界的那些
+      const order = prefetchOrder(current, pageUrls.length, dir, ahead, behind);
+      for (const pageNo of order) {
+        const next = byNo.get(pageNo);
+        if (!next) continue;
         const held = preloadRef.current.get(pageNo);
         if (held) { keep.set(pageNo, held); continue; } // 已预取过，别重复发请求
+        /**
+         * 🚨 融合页不渲染 <img>（正文由 canvas 承载），这里 new Image()+decode 只是
+         * 把 7 张永远不会显示的位图钉在内存里（1200×1800×4 ≈ 60MB），并且故意再下一次
+         * 同一张图（Worker 已经在取）。而窗口前探 6 页时这些页的 ReaderFusedPage 早已挂载，
+         * 预取在这里是纯重复。判据与 renderPage 共用 willUseFused，避免两处漂移。
+         */
+        if (willUseFused(next.image, scrambleSliceCount(albumId, imageName(next)))) continue;
         const im = new Image();
         im.decoding = "async";
         im.src = next.image;
@@ -897,9 +1128,28 @@ export default function ReaderPanel({
         keep.set(pageNo, im);
       }
       preloadRef.current = keep;
-    }, PRELOAD_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [current, pageUrls]);
+    };
+    const now = Date.now();
+    const wait = PRELOAD_DEBOUNCE_MS - (now - preloadLastRef.current);
+    if (wait <= 0) {
+      preloadLastRef.current = now;
+      run();
+    } else {
+      if (preloadTimerRef.current) window.clearTimeout(preloadTimerRef.current);
+      preloadTimerRef.current = window.setTimeout(() => {
+        preloadTimerRef.current = 0;
+        preloadLastRef.current = Date.now();
+        run();
+      }, wait);
+    }
+    return () => {
+      if (preloadTimerRef.current) { window.clearTimeout(preloadTimerRef.current); preloadTimerRef.current = 0; }
+    };
+    // 依赖是「当前页 + 页列表 + 滚动方向」：换章/换源时 pageUrls 必换，而 albumId / scrambleId
+    // 与它同批变化；willUseFused 是读同一批值的纯函数（不是新状态源）。
+    // 方向进依赖是有意的：读者一回头，预取名额的分配就该当场翻过来（一次 setState 而已）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current, pageUrls, winDir]);
 
   // 卸载时放掉预取引用（图片缓存本身由浏览器管，不在这里动）
   useEffect(() => () => { preloadRef.current.clear(); }, []);
@@ -915,8 +1165,19 @@ export default function ReaderPanel({
     return () => { releaseOfflinePageUrls(); };
   }, []);
 
-  // 卸载时关掉重排 Worker（避开"阅读器退了、Worker 线程还在"的残留；下次进阅读器会按需重建）
-  useEffect(() => () => { stepSpringRef.current?.cancel(); shutdownScrambleWorker(); }, []);
+  // 进阅读器给共享 Worker 记一笔引用；卸载时作废一切在途异步操作（切章/换源/测速/自愈定时器），
+  // 最后一个实例退出才真正关线程（双阅读器共存时任一实例卸载不再打断另一实例）
+  useEffect(() => {
+    retainScrambleWorker();
+    return () => {
+      stageGenRef.current += 1;
+      speedGenRef.current += 1;
+      cachedGenRef.current += 1;
+      if (healTimerRef.current) { window.clearTimeout(healTimerRef.current); healTimerRef.current = 0; }
+      stepSpringRef.current?.cancel();
+      releaseScrambleWorker();
+    };
+  }, []);
 
 
   const loadedPage = useMemo(() => pages.find((p) => Number(p.page) === current) || pages[0], [pages, current]);
@@ -943,7 +1204,7 @@ export default function ReaderPanel({
     stepSpringRef.current = null;
   }, []);
   /**
-   * 把滚动弹簧到目标页顶（±1 页步进专用）：从当前滚动位置带速度出发，收尾精确落位；
+   * 把滚动缓动到目标页顶（±1 页步进专用）：240ms 固定时长曲线一趟走完、整数像素收尾；
    * 用户触摸/滚轮一接管立刻取消，绝不与手动滚动打架。找不到页元素返回 false 由调用方瞬时定位。
    */
   const springStepToPage = useCallback((p: number) => {
@@ -961,22 +1222,45 @@ export default function ReaderPanel({
     const stopOnUser = () => cancelStepSpring();
     const evs: Array<keyof WindowEventMap> = ["touchstart", "wheel"];
     for (const ev of evs) window.addEventListener(ev, stopOnUser, { passive: true, once: true });
-    stepSpringRef.current = animateSpring({
-      from, to: target, stiffness: 170, damping: 24,
-      onUpdate: (x) => scrollToTopOf(hostInfo, x),
-      onComplete: () => {
+    // 固定时长缓动而非弹簧：弹簧从静止起步第一帧只走约 2.4% 距离（白白起了个加速段），程序触发的整页步进
+    // 用它必然迟钝；且逐帧写 scrollTop 本就会回到主线程执行，那就用 240ms 曲线一趟走完（easeOutCubic
+    // 起步快、收尾软），整数像素落位避免末帧抖。触摸/滚轮接管逻辑保持不变（stopOnUser 监听在上面）。
+    const stepStart = performance.now();
+    const stepDur = 240;
+    let stepRaf = 0;
+    let stepDead = false;
+    const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
+    const stepTick = (now: number) => {
+      if (stepDead) return;
+      const t = Math.min(1, (now - stepStart) / stepDur);
+      scrollToTopOf(hostInfo, Math.round(from + (target - from) * easeOutCubic(t)));
+      if (t < 1) { stepRaf = requestAnimationFrame(stepTick); return; }
+      scrollToTopOf(hostInfo, target);
+      for (const ev of evs) window.removeEventListener(ev, stopOnUser);
+      stepSpringRef.current = null;
+    };
+    stepRaf = requestAnimationFrame(stepTick);
+    stepSpringRef.current = {
+      cancel: () => {
+        stepDead = true;
+        cancelAnimationFrame(stepRaf);
         for (const ev of evs) window.removeEventListener(ev, stopOnUser);
         stepSpringRef.current = null;
       },
-    });
+    };
     return true;
   }, [cancelStepSpring]);
 
   const jumpTo = useCallback((target: number, opts?: { instant?: boolean }) => {
-    const p = Math.min(Math.max(1, target), total);
+    // 非数字输入（跳页框粘字母）会让 target 变 NaN：Math.min/max 对 NaN 无效，
+    // 一旦 current=NaN 后续 ±1 恒 NaN、浮标进度也变 NaN 且无法自恢复（2026-12-12 审查）
+    if (!Number.isFinite(target)) return;
+    const p = Math.min(Math.max(1, Math.round(target)), total);
     if (mode === "continuous") {
       // ±1 页步进走弹簧（键盘/控制条翻页的惯性感）；浮标拖动等显式 instant 的走瞬时定位（跟手优先）
-      const stepped = !opts?.instant && Math.abs(p - currentRef.current) === 1 && !isLowFx() && springStepToPage(p);
+      // 减少动态效果时不做 240ms 整屏滚动（逐帧写 scrollTop 不经过 CSS，CSS 的开关管不到它）
+      const stepped = !opts?.instant && Math.abs(p - currentRef.current) === 1
+        && !isLowFx() && !prefersReducedMotion() && springStepToPage(p);
       if (!stepped) {
         cancelStepSpring();
         const el = document.getElementById("jm-pg-" + p);
@@ -994,13 +1278,24 @@ export default function ReaderPanel({
   //    `pointer-events: none`）。原因是它是阅读器里**唯一的跳页入口**，而触摸设备没有 hover、
   //    只有 scroll 会唤醒它 —— 用户想拖它的时候它恰好已经淡出了，等于抓不到。
   //    常时可命中带来两个必须一起做的配套（见下）：拖动阈值、轻点委托。
+  /** 浮标"应保持可见到"的时间戳：滚动路径每帧都会调 showRail，不能每帧增删定时器 */
+  const railVisibleUntilRef = useRef(0);
   const showRail = useCallback(() => {
+    /**
+     * 滚动时 compute() 每帧都会调到这里。原实现"每帧 clearTimeout + setTimeout"
+     * 等于 60 次/秒的定时器增删，纯浪费。改成：只延长"应可见到"的时间戳，
+     * 定时器只在第一次挂上，到点后按时戳决定"再等一会儿还是真的隐藏"。
+     */
+    railVisibleUntilRef.current = Date.now() + 1700;
+    if (railTimer.current !== null) return;
     setRailVisible(true);
-    if (railTimer.current !== null) window.clearTimeout(railTimer.current);
-    railTimer.current = window.setTimeout(() => {
+    const tick = () => {
+      const left = railVisibleUntilRef.current - Date.now();
+      if (left > 0) { railTimer.current = window.setTimeout(tick, left); return; }
       railTimer.current = null;
       setRailVisible(false);
-    }, 1700);
+    };
+    railTimer.current = window.setTimeout(tick, 1700);
   }, []);
 
   const scrubPageFromY = useCallback((clientY: number): number => {
@@ -1022,7 +1317,10 @@ export default function ReaderPanel({
 
   const onRailPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
     if (total <= 1) return;
+    // 第二根手指不许接管在途拖动（覆写 downY 会提前结束本次拖动）
+    if (draggingRef.current) return;
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    railPointerIdRef.current = e.pointerId;
     draggingRef.current = true;
     railMovedRef.current = false;
     railDownYRef.current = e.clientY;
@@ -1042,7 +1340,7 @@ export default function ReaderPanel({
   }, [total]);
 
   const onRailPointerMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current) return;
+    if (!draggingRef.current || e.pointerId !== railPointerIdRef.current) return;
     if (!railMovedRef.current) {
       // 触摸按下总会抖几个像素：不设阈值的话，"轻点"也会变成"拖到手指那一页"
       if (Math.abs(e.clientY - railDownYRef.current) < RAIL_DRAG_PX) return;
@@ -1053,8 +1351,10 @@ export default function ReaderPanel({
     railJump(p);
   }, [railJump, scrubPageFromY]);
 
-  const onRailPointerEnd = useCallback(() => {
+  const onRailPointerEnd = useCallback((e?: ReactPointerEvent<HTMLDivElement>) => {
     if (!draggingRef.current) return;
+    if (e && railPointerIdRef.current !== null && e.pointerId !== railPointerIdRef.current) return;
+    railPointerIdRef.current = null;
     draggingRef.current = false;
     if (railMovedRef.current) setScrubPage(null);
     showRail();
@@ -1151,7 +1451,31 @@ export default function ReaderPanel({
       }
       // 已滚到底：最后一页可能不足以越过参考线
       const st = scrollTopOf(hostInfo);
+      // 滚动速度样本（平滑）：窗口前探助推与翻页弹簧初速度共用；长静止后直接清零防误判
+      const nowMs = Date.now();
+      const dtMs = nowMs - scrollLastTRef.current;
+      if (dtMs > 0 && dtMs <= 300 && scrollLastTRef.current > 0) {
+        const inst = ((st - scrollLastStRef.current) / dtMs) * 1000;
+        scrollVelRef.current = scrollVelRef.current * 0.6 + inst * 0.4;
+      } else if (dtMs > 300) {
+        // 长静止后首个事件：速度样本作废（停稳期间 boost 不再残留到下一次滚动帧上）
+        scrollVelRef.current = 0;
+      }
+      scrollLastStRef.current = st;
+      scrollLastTRef.current = nowMs;
+      const vel = scrollVelRef.current;
+      setWinBoost(vel > 1400 ? 2 : vel > 500 ? 1 : vel < -500 ? -1 : 0);
+      /**
+       * 方向（粘滞）：只要还在往某一侧动就记住它。窗口的「前探名额」与预取顺序都按它分配
+       * —— 往上翻时余量给上侧，这就是「以用户当前所在页为中心、方向优先」的开关。
+       * 阈值取得很小（80px/s，正常慢拖也超过它），免得读者刚回头的那一两屏还按旧方向分配。
+       */
+      if (vel > 80) scrollDirRef.current = 1;
+      else if (vel < -80) scrollDirRef.current = -1;
+      setWinDir(scrollDirRef.current);
       if (st + host.clientHeight >= host.scrollHeight - 6) cur = total;
+      // 当前页的 ref 当场更新：融合解码的优先级打分要读最新值（不能等 setState 那一帧）
+      currentRef.current = cur;
       setCurrent(cur);
       setJumpInput(String(cur));
       showRail();
@@ -1185,6 +1509,12 @@ export default function ReaderPanel({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // 输入框里打字（跳页框方向键/空格）与弹窗打开时不翻页（2026-12-12 审查）：
+      // 原先无条件 preventDefault+翻页，弹窗底下的页面会被改动、输入光标被劫持
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      const d = dialogRef.current;
+      if (d.sourceOpen || d.chapOpen || d.cacheOpen || d.settingsOpen) return;
       if (e.key === "ArrowDown" || e.key === "PageDown" || e.key === " ") { e.preventDefault(); jumpTo(current + 1); }
       if (e.key === "ArrowUp" || e.key === "PageUp") { e.preventDefault(); jumpTo(current - 1); }
       if (e.key === "ArrowLeft") { e.preventDefault(); jumpTo(current - 1); }
@@ -1193,6 +1523,9 @@ export default function ReaderPanel({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [current, jumpTo]);
+
+  // 单页普通 <img> 的挂起看门狗（与连续模式 ReaderPageView 同一条链；融合页走 Worker 不经此 img）
+  useImgStallWatchdog(singleImgRef, (e) => onImgError(e), mode + ":" + String(loadedPage?.page ?? "") + ":" + stageGen, mode === "single");
 
   /** 图源候选：快速通道 + 官方图源列表 */
   function buildSourceRows(): Array<{ key: string; title: string }> {
@@ -1231,7 +1564,9 @@ export default function ReaderPanel({
     healAtRef.current = Date.now();
     pageFailRef.current = 0;
     pushToast("正文图连续加载失败，正在自动换源…", "err");
-    window.setTimeout(() => { void runSpeedTest(undefined, { avoidCurrent: true }); }, 700);
+    // 定时器存句柄：卸载时清掉（否则退出后仍拉起测速并全局换源，见卸载清理）
+    if (healTimerRef.current) window.clearTimeout(healTimerRef.current);
+    healTimerRef.current = window.setTimeout(() => { healTimerRef.current = 0; void runSpeedTest(undefined, { avoidCurrent: true }); }, 700);
   }
 
   /** <img onError>：CORS 回退 → 退避重试 → 彻底失败时上报（见 handlePageImgError） */
@@ -1241,6 +1576,11 @@ export default function ReaderPanel({
 
   /** <img onLoad>：先把重试计数与失败态清掉（慢速恢复里成功了也要把界面复原），再重排 */
   function onPageLoaded(im: HTMLImageElement) {
+    {
+      const t = typeof performance !== "undefined" ? Math.round(performance.now() - openPerfRef.current) : 0;
+      const tail = String(im.currentSrc || im.src || "").split("/").slice(-1)[0].slice(0, 36);
+      jlog("page ready " + (im.dataset.page || "?") + " t=" + t + "ms " + tail);
+    }
     clearPageRetry(im);
     delete im.dataset.retryN;
     const box = pageBoxOf(im);
@@ -1258,23 +1598,40 @@ export default function ReaderPanel({
 
   /** 手动选源：立刻关浮层，阅读器先进加载骨架，再按新源从头填充（失败把原页放回） */
   async function changeSource(key: string) {
-    if (sourceBusy) return;
+    if (sourceBusyRef.current) return;
+    sourceBusyRef.current = true;
+    const gen = ++stageGenRef.current;
     setSourceBusy(key);
     client.setImageShunt(key);
     closeSourcePicker();
+    // 换源 = 同一个源换了图床，**页序没变**：记下当前页，提交后落回同一页
+    const keepPage = currentRef.current;
     const prevPages = beginRestage();
     try {
       if (key !== "0") await client.getSetting();
+      if (gen !== stageGenRef.current) return; // 期间已切章/换源/卸载：旧结果不提交
       // 预检开着：万一这个源返回的页 URL 落在拉不动的图床上，会自动换成同路径的可用镜像
       const [r] = await Promise.all([client.getRead(albumId), holdStage()]);
-      if (!r) { setPageUrls(prevPages); return; }
+      if (gen !== stageGenRef.current) return;
+      // 服务端 200 + 空 images（付费未购/会话过期/图源抽风）不能当成功：否则永久卡骨架。
+      // 保留已切的图源不回滚（源本身未必错），只把原页放回并明说（2026-12-12 审查）。
+      if (!r || !Array.isArray(r.images) || r.images.length === 0) {
+        setPageUrls(prevPages);
+        pushToast("该图源暂无可读内容，已保留原页", "err");
+        return;
+      }
       setPageUrls(r.images);
-      commitRestage();
+      commitRestage(keepPage, r.images.length);
       pushToast(key === "0" ? "已开启快速通道" : "图源已切换", "ok");
     } catch {
+      if (gen !== stageGenRef.current) return;
       pushToast("图源切换失败，请重试", "err");
       setPageUrls(prevPages);
     } finally {
+      // 无条件复位：并发已由 sourceBusyRef 挡住（同一时刻只有一个换源在跑），
+      // 而 stageGenRef 会被**别的**操作（切章）顶掉 —— 若按代际复位，
+      // 一旦切章插进来 sourceBusyRef 就永久为 true，换源功能彻底失效到重进阅读器。
+      sourceBusyRef.current = false;
       setSourceBusy(null);
     }
   }
@@ -1303,7 +1660,8 @@ export default function ReaderPanel({
    * 正文慢甚至拉不到图的图床。现在拿当前话第 1 页的路径去换 host 测，测的就是真正要看的东西。
    */
   async function runSpeedTest(gen = ++speedGenRef.current, opts: { avoidCurrent?: boolean } = {}) {
-    if (testing) return;
+    if (testingRef.current) return;
+    testingRef.current = true;
     setTesting(true);
     try {
       if (!client.setting) {
@@ -1343,7 +1701,8 @@ export default function ReaderPanel({
       }
       if (gen !== speedGenRef.current) return; // 弹窗已关闭：不再测速
       // 用 <img> 真实解码测：no-cors 的 fetch 对 403/404 也返回 ok，会把"连得上但不给图"的源当成可用
-      const samples = await measureImages(items);
+    // 与启动选优同一口径：先 Range 验真图，判断不了才回落整图解码（见 core/speed.measureImagesSmart）
+    const samples = await measureImagesSmart(items);
       if (gen !== speedGenRef.current) return; // 测速期间被关闭：结果作废，不切源
       jlog("speedtest", samples.map((s) => String(s.tag) + "=" + s.ms + (s.ok ? "" : "×")).join(" "));
       // 每行写回耗时/可用性：按 tag 精确对应（原来拿 url.includes(host) 反查，host 互为子串时会串行）
@@ -1363,17 +1722,27 @@ export default function ReaderPanel({
         pushToast("所有图源均测速失败，请检查网络后重试", "err");
         return;
       }
+      if (gen !== speedGenRef.current) return; // 测速期间被关闭/卸载：不执行全局换源
       const bestKey = String(best.tag);
       const bestTitle = rows.find((x) => x.key === bestKey)?.title || "图源";
       client.setImageShunt(bestKey);
       // 换源同样是整块重载：与手动选源一致，先骨架再从第 1 页填充（失败把原页放回）
+      // ⚠️ "从第 1 页填充"改掉了：自动/手动换源都保留当前页（见 commitRestage 的 restoreTo）
+      const keepPage = currentRef.current;
+      const stageOp = ++stageGenRef.current;
       const prevPages = beginRestage();
       try {
         // 预检开着：测速挑的是"图床"，而 /comic_read 可能把这个 key 落到另一个图床 ——
         // 预检正好补上这一环（真实页 URL 不可用就换同路径镜像），不会再出现"选了却全黑"
         const r = await client.getRead(albumId);
-        if (!r) setPageUrls(prevPages);
-        else { setPageUrls(r.images); commitRestage(); }
+        if (gen !== speedGenRef.current || stageOp !== stageGenRef.current) return; // 已被更新的操作接管：不提交旧源页面
+        if (!r || !Array.isArray(r.images) || r.images.length === 0) {
+          // 200 + 空页不是成功（付费未购/图源抽风）：放回原页，不把人扔在骨架上（与 changeSource 同口径）
+          setPageUrls(prevPages);
+          pushToast("测速选出的图源暂无可读内容，已保留原页", "err");
+          return;
+        }
+        setPageUrls(r.images); commitRestage(keepPage, r.images.length);
         // 快速通道（key 0）常常封面上排第一但正文拉不到图：跳过它时要说明，别让用户以为选错了
         const skippedExpress = bestKey !== "0"
           && samples.some((s) => s.ok && String(s.tag) === "0" && s.ms < best.ms);
@@ -1385,6 +1754,7 @@ export default function ReaderPanel({
     } catch {
       pushToast("测速切换失败，请重试", "err");
     } finally {
+      testingRef.current = false;
       setTesting(false);
     }
   }
@@ -1490,13 +1860,22 @@ export default function ReaderPanel({
     return { pages: r.images, scrambleId: r.scramble_id };
   }
 
-  /** 换话/换源的最短加载态：数据秒回时也能看见骨架，不会一闪而过 */
-  const STAGE_MIN_MS = 180;
+  /**
+   * 换话/换源的最短加载态：数据秒回时也能看见骨架，不会一闪而过。
+   *
+   * ⚠️ 180ms → 100ms（2026-12-12 复审）：`beginRestage()` 已经把 pageUrls 清空、骨架**立刻**上屏，
+   * "防止骨架一闪而过"这个目标其实已经由骨架本身达成了；再叠一个 Promise.all 的固定下限，
+   * 只是把内容统一推迟。对**离线/已缓存**的话（`resolvePages` 通常 5~20ms）每一话都白等 ~160ms，
+   * 而连续翻话正是离线用户最高频的操作。100ms 既在"能感知卡顿"的下界之上，又把白等压到一半以内。
+   */
+  const STAGE_MIN_MS = 100;
   const holdStage = () => new Promise<void>((res) => window.setTimeout(res, STAGE_MIN_MS));
 
   /** 整块重载第一步：清空当前页 → 阅读器立刻显示骨架；返回原页以便失败时放回 */
   function beginRestage(): ReadPage[] {
     const prev = pageUrls;
+    // 换话/换源必须清预加载：按页码 keep 的旧源 <img> 若留着，新源前方页会被误判「已预取」假命中
+    preloadRef.current.clear();
     blobCursorRef.current = blobCheckpoint();
     // 新一话/新图源：失败计数归零（自愈次数与冷却保留，避免换源失败后立刻再自愈一次）
     pageFailRef.current = 0;
@@ -1504,13 +1883,32 @@ export default function ReaderPanel({
     return prev;
   }
 
-  /** 整块重载第二步：新页已就绪，整块重挂并回到第 1 页（与重新进入阅读器一致） */
-  function commitRestage(): void {
-    setCurrent(1);
-    setJumpInput("1");
+  /**
+   * 整块重载第二步：新页已就绪。
+   *
+   * @param restoreTo 要落到的页码。**换源**（自动/手动）传当前页 —— 同一个源只是换了图床，
+   *                  页序完全没变，把读者甩回第 1 页是纯损失；**切章**不传（新的一话从第 1 页开始）。
+   * @param totalNow  新页总数，用于夹取（换源后页数理论上相同，但服务端可能变动）。
+   *                  参数名不能叫 `total`：那会遮蔽组件里"当前话总页数"的 state（no-shadow）。
+   */
+  function commitRestage(restoreTo = 1, totalNow = 1): void {
+    const target = restoreTo > 1 ? Math.min(restoreTo, Math.max(1, totalNow)) : 1;
+    setCurrent(target);
+    setJumpInput(String(target));
     setScrubPage(null);
     setStageGen((g) => g + 1);
     resetReaderScroll();
+    if (target > 1) {
+      /**
+       * 保留阅读位置：占位盒的 `--jm-ar` 高度是确定的，即使新图还没解码，
+       * scrollIntoView 也能落到正确位置。放 rAF 里是因为新页的 DOM 下一帧才提交。
+       */
+      window.requestAnimationFrame(() => {
+        const el = document.getElementById("jm-pg-" + target);
+        if (el) el.scrollIntoView({ block: "start" });
+        else scheduleRecompute();
+      });
+    }
   }
 
   /** 阅读用页列表：本地命中就把已缓存页换成 blob URL，未缓存页回落原 URL */
@@ -1536,10 +1934,13 @@ export default function ReaderPanel({
 
   /** 阅读器内换话：离线/已缓存话走本地，其余走网络 */
   async function switchToChapter(c: BookChapter) {
-    if (switchBusy) return;
+    if (switchBusyRef.current) return;
     const id = String(c.id);
     const label = chapterLabel(c) || ("#" + id);
+    // 同一话：只关浮层，不要 bump stageGen（否则会把在途的换源无谓作废）
     if (id === String(albumId)) { setChapOpen(false); return; }
+    switchBusyRef.current = true;
+    const gen = ++stageGenRef.current;
     setSwitchBusy(true);
     setSwitchKey(id);
     // 立刻关浮层并把当前页清空：阅读器先显示骨架（正在加载阅读数据…），新一话拿到后逐页填充
@@ -1547,6 +1948,8 @@ export default function ReaderPanel({
     const prevPages = beginRestage();
     try {
       const [next] = await Promise.all([resolvePages(id), holdStage()]);
+      // 慢的第一个切章可能后提交覆盖快的第二个（错位一话）：代际不对直接作废（2026-12-12 审查）
+      if (gen !== stageGenRef.current) return;
       if (!next) { pushToast("该话本地数据缺失，联网后可加载", "err"); setPageUrls(prevPages); return; }
       setOverride({ id, pages: next.pages, scrambleId: next.scrambleId, label, sort: Number(c.sort) || undefined });
       commitRestage();
@@ -1554,9 +1957,13 @@ export default function ReaderPanel({
       // 回写外层详情页的"当前话"：否则退回详情还停在进入阅读器时那一话
       onChapterChange?.(id, label, Number(c.sort) || undefined);
     } catch (err) {
+      if (gen !== stageGenRef.current) return;
       pushToast("切换失败：" + String(err).replace(/^Error: /, "").slice(0, 80), "err");
       setPageUrls(prevPages);
     } finally {
+      // 无条件复位（理由同 changeSource 的 finally）：并发已由 switchBusyRef 挡住，
+      // 按 stageGenRef 复位会被别的操作顶掉而永久卡死切章。
+      switchBusyRef.current = false;
       setSwitchBusy(false);
       setSwitchKey(null);
     }
@@ -1596,9 +2003,19 @@ export default function ReaderPanel({
 
   /** 弹窗确认：逐话入队（已缓存的话在弹窗里不可选） */
   async function confirmCache() {
-    if (cacheBusy) return;
-    const picked = chapters.filter((c) => cacheSel.has(String(c.id)));
+    if (cacheBusyRef.current) return;
+    // 确认前按最新 cachedIds 再滤一遍：弹窗打开后刚缓存完的话不应再计入失败数（2026-12-12 审查）
+    const picked = chapters.filter((c) => cacheSel.has(String(c.id)) && !cachedIds.has(String(c.id)));
+    /**
+     * ⚠️ 忙碌锁必须在"空选择早退"**之后**才置位。原来先置 true 再早退，而早退路径走不到
+     * 下面的 finally → `cacheBusyRef` 恒为 true，此后**本阅读器会话内**点「确认缓存」
+     * 永远在第一行 return（点了完全没反应），只能退出阅读器重进。
+     * 触发路径很常见：选中几话 → 确认入队 → 后台 refreshCached 把它们标成已缓存 →
+     * 再点确认时 filtered 集合已空。同文件的 switchToChapter / changeSource 都在
+     * finally 里无条件复位，只有这一条漏了。
+     */
     if (picked.length === 0) { pushToast("请至少选择一话", "info"); return; }
+    cacheBusyRef.current = true;
     setCacheBusy(true);
     let ok = 0;
     let fail = 0;
@@ -1610,6 +2027,7 @@ export default function ReaderPanel({
       pushToast(fail === 0 ? "已加入缓存队列（" + ok + " 话）" : "已加入 " + ok + " 话，" + fail + " 话未能加入", fail === 0 ? "ok" : "err");
       setCacheOpen(false);
     } finally {
+      cacheBusyRef.current = false;
       setCacheBusy(false);
     }
   }
@@ -1755,6 +2173,17 @@ export default function ReaderPanel({
     scheduleRecompute();
   }
 
+  /**
+   * 这一页是否会走融合路径（正文由 Worker 直取字节 + 重组）。
+   *
+   * 渲染与预取**必须**共用同一个判据：两处表达式一旦漂移，预取就会去解码一张永远不会显示的图
+   * （7 张 1200×1800 位图 ≈ 60MB，外加一次重复下载），或者该预热的页反而没预热。
+   */
+  function willUseFused(src: string, parts: number): boolean {
+    return !offline && parts >= 2 && pageNeedsUnscramble(src, albumId, scrambleId)
+      && /^https?:/i.test(src) && offloadAvailable() && !fusedHostBlocked(src);
+  }
+
   function renderPage(p: ReadPage) {
     const src = pageSrc(p);
     const name = imageName(p);
@@ -1763,10 +2192,10 @@ export default function ReaderPanel({
     // 无 CORS/无 Worker/离线/已拉黑的页回落原来的 <img> 路（组件内失败自动切换，这里只决定首选）。
     // 条数算法与 <img> 路共用同一把尺（name 即 <img> 的 alt，pageNameOf 的取值源）。
     const parts = scrambleSliceCount(albumId, name);
-    if (!offline && parts >= 2 && pageNeedsUnscramble(src, albumId, scrambleId) && /^https?:/i.test(src) && offloadAvailable() && !fusedHostBlocked(src)) {
+    if (willUseFused(src, parts)) {
       return (
         <ReaderFusedPage key={String(p.page)} page={p.page} ar={arOf(p.page)} src={src} name={name}
-          known={known} parts={parts} repairOn={deseam}
+          known={known} parts={parts} repairOn={deseam} pageScore={pageScore}
           onReady={markFusedReady} onLoad={onPageLoadStable} onError={onPageErrorStable} onRetry={onPageRetryStable} />
       );
     }
@@ -1791,10 +2220,13 @@ export default function ReaderPanel({
     jlog("toggle pressed →", next ? "ON（显示修复后）" : "OFF（显示原图）", "album=" + albumId, "pages=" + pageUrls.length, "scrambleId=" + String(scrambleId));
     // 只写模块真值：它会派发 jm:deseam，上面的订阅再把按钮态同步过来（单一数据源）
     setDeseam(next);
-    // 立即重绘已渲染页面：关闭 → 原图，开启 → 修复后效果
-    document.querySelectorAll<HTMLImageElement>("img.jm-page, img.jm-single").forEach((im) => {
+    // 立即重绘已渲染页面：关闭 → 原图，开启 → 修复后效果。
+    // 作用域限定本实例 root：双阅读器共存时全局扫会把另一实例的书按本实例的 albumId/scrambleId 重排（2026-12-12 审查）
+    (rootRef.current ?? document).querySelectorAll<HTMLImageElement>("img.jm-page, img.jm-single").forEach((im) => {
       delete im.dataset.scrambleKey;
-      applyScramble(im, albumId, scrambleId);
+      // 单点重绘：失败就保持现状（不冒泡成未捕获 Promise —— 那会弹一条「Promise错误」红条）
+      const p = applyScramble(im, albumId, scrambleId);
+      if (p) void p.catch(() => { /* 保持现状 */ });
     });
     pushToast(
       next
@@ -1986,14 +2418,14 @@ export default function ReaderPanel({
         {/* key 跟着页走：换页时转圈重新出现，不会沿用上一页的"已就绪"标记 */}
         {useFusedSingle && page ? (
           <ReaderFusedPage key={stageGen + ":" + String(page.page)} single dirAttr={singleDir} page={page.page} ar={arOf(page.page)}
-            src={singleSrc} name={singleName} known={seenPagesRef.current.has(page.page)}
+            src={singleSrc} name={singleName} known={seenPagesRef.current.has(page.page)} pageScore={pageScore}
             parts={singleParts} repairOn={deseam} onReady={markFusedReady}
             onLoad={onPageLoaded} onError={onImgError}
             onRetry={(im) => { if (im) resetPageImage(im); }} />
         ) : (
           <div className="jm-single-wrap" data-dir={singleDir} key={stageGen + ":" + (page ? String(page.page) : "none")}>
             <span className="loading-spinner" aria-hidden="true" />
-            {page && <img key={String(page.page)} className="jm-single" src={pageSrc(page)} alt={imageName(page)} crossOrigin="anonymous" loading="lazy" decoding="async"
+            {page && <img ref={singleImgRef} key={String(page.page)} className="jm-single" src={pageSrc(page)} alt={imageName(page)} crossOrigin="anonymous" loading="lazy" decoding="async"
               onLoad={(e) => { onPageLoaded(e.currentTarget); }}
               onError={onImgError} />}
             <button type="button" className="jm-retry" onClick={(e) => {

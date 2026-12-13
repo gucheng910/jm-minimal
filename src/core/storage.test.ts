@@ -44,6 +44,21 @@ describe("登录态判据（唯一来源）", () => {
     expect(sessionStore.needsMemberRefresh()).toBe(false);
   });
 
+  it("authStale：标记/清除，且 saveAuth/clearAuth 都会清掉它", () => {
+    sessionStore.token = "tok";
+    expect(sessionStore.authStale).toBe(false);
+    sessionStore.markAuthStale();
+    expect(sessionStore.authStale).toBe(true);
+    sessionStore.clearAuthStale();
+    expect(sessionStore.authStale).toBe(false);
+    sessionStore.markAuthStale();
+    sessionStore.saveAuth("tok2", { uid: 2 });
+    expect(sessionStore.authStale).toBe(false);
+    sessionStore.markAuthStale();
+    sessionStore.clearAuth();
+    expect(sessionStore.authStale).toBe(false);
+  });
+
   it("saveAuth / clearAuth 都会广播 jm:authChanged", () => {
     const seen = vi.fn();
     const off = on("jm:authChanged", seen);
@@ -52,6 +67,20 @@ describe("登录态判据（唯一来源）", () => {
     sessionStore.clearAuth();
     expect(sessionStore.isLoggedIn()).toBe(false);
     expect(seen).toHaveBeenCalledTimes(2);
+    off();
+  });
+
+  it("clearSessionKeepAccount：清会话但保留「记住的账号」（自愈后还能自动续期）", () => {
+    const seen = vi.fn();
+    const off = on("jm:authChanged", seen);
+    sessionStore.saveAuth("tok", { uid: 3, username: "u" });
+    sessionStore.account = { username: "u", password: "p" };
+    sessionStore.markAuthStale();
+    sessionStore.clearSessionKeepAccount();
+    expect(sessionStore.isLoggedIn()).toBe(false);
+    expect(sessionStore.authStale).toBe(false);
+    expect(sessionStore.account).toEqual({ username: "u", password: "p" });
+    expect(seen).toHaveBeenCalledTimes(2); // saveAuth + clearSessionKeepAccount
     off();
   });
 });

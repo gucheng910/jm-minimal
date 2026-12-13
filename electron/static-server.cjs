@@ -14,51 +14,9 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
-
-const MIME = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript",
-  ".mjs": "text/javascript",
-  ".css": "text/css",
-  ".json": "application/json",
-  ".webmanifest": "application/manifest+json",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".ico": "image/x-icon",
-  ".woff2": "font/woff2",
-  ".wasm": "application/wasm"
-};
-
-/**
- * 把请求 URL 解析成磁盘路径。
- * @returns {{status:200, file:string} | {status:400} | {status:403}}
- */
-function resolveFile(root, rawUrl) {
-  let pathname;
-  try {
-    pathname = decodeURIComponent(String(rawUrl || "/").split("?")[0]);
-  } catch {
-    // 畸形百分号转义（/% 等）：400 而不是让 URIError 冒到主进程
-    return { status: 400 };
-  }
-  if (pathname.indexOf("\0") !== -1) return { status: 400 };
-  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-  const file = path.normalize(path.join(root, rel));
-  // 必须带上分隔符：只比 root 时，"E:\...\dist-legacy" 因为共享 "dist" 前缀会被放行
-  if (file !== root && file.slice(0, root.length + path.sep.length) !== root + path.sep) {
-    return { status: 403 };
-  }
-  return { status: 200, file };
-}
-
-/** 只有"页面导航"才允许回退到 index.html */
-function wantsHtml(req) {
-  const accept = String((req.headers && req.headers.accept) || "");
-  return accept === "" || accept.indexOf("text/html") !== -1;
-}
+// 解析逻辑（MIME / 越界判定 / SPA 回退）抽到 static-resolve.cjs，
+// 与 main.cjs 的 app:// 协议处理器共用同一套，降级走 HTTP 时行为不漂移。
+const { MIME, resolveFile, wantsHtml } = require("./static-resolve.cjs");
 
 function createStaticServer(root) {
   return http.createServer((req, res) => {

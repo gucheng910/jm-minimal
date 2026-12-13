@@ -27,6 +27,7 @@ interface Props {
   hasMore: boolean;
   busy: boolean;
   error: string;
+  onRetry?: () => void;
   searched: boolean;
   hotTags: string[];
   hotErr: string;
@@ -53,6 +54,7 @@ export default function SearchFeed({
   hasMore,
   busy,
   error,
+  onRetry,
   searched,
   hotTags,
   hotErr,
@@ -118,6 +120,7 @@ export default function SearchFeed({
             hasMore={hasMore}
             busy={busy}
             error={error}
+            onRetry={onRetry}
             onOpen={onOpenAlbum}
             onLoadMore={onLoadMore}
             /* 搜索特有的空态：骨架之后、网格之前 */

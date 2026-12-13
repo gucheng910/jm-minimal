@@ -25,3 +25,20 @@ export function albumCoverUrl(a: AlbumSummary): string {
   }
   return direct;
 }
+
+/**
+ * 列表点进详情时记住这本书的 update_at：详情接口只有 addtime，按它拼的 t 与列表的 t 不是同一个 URL，
+ * 封面字节缓存（Worker IDB / HTTP）必然 miss、进详情要重下载一次。点卡片时把列表那份 update_at 记下来，
+ * 详情拼封面时优先用它（同 id 同 t → 同 URL → 命中缓存，morph 结束后不会再“重新加载一次”）。
+ */
+const coverUpdateAtMemory = new Map<string, string>();
+export function rememberCoverUpdateAt(id: unknown, upd: unknown): void {
+  const k = String(id || "");
+  const v = String(upd || "");
+  if (!k || !v) return;
+  coverUpdateAtMemory.set(k, v);
+  if (coverUpdateAtMemory.size > 200) coverUpdateAtMemory.clear();
+}
+export function rememberedCoverUpdateAt(id: unknown): string {
+  return coverUpdateAtMemory.get(String(id || "")) || "";
+}

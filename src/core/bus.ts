@@ -48,6 +48,12 @@ export interface AppEvents {
   "jm:gotoDns": undefined;
   /** 登录态变化（登录/登出/自动续期）——各页面据此同步登录相关 UI */
   "jm:authChanged": undefined;
+  /**
+   * 会话已被服务端判定失效（401 且自动续期不可用）。
+   * 与 `jm:authChanged` 的区别：token 可能还在（会员资料仍显示），但所有鉴权请求都会失败；
+   * 订阅方（App）据此提示「登录已过期，请重新登录」并把登录框摆出来。
+   */
+  "jm:authExpired": { reason?: string } | undefined;
   /** 请求打开换源浮层（设置页「诊断与线路」复用顶栏那一个浮层） */
   "jm:openSource": undefined;
   /**

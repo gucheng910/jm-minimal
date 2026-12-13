@@ -6,8 +6,10 @@
 //   - 进出场都用 transition（**可被打断**：手快时从当前位移继续滑），
 //     方向由 data-nav 决定"关闭位在右还是左"，见下方 phase 说明。
 import { memo, useEffect, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import { AlbumGrid } from "./AlbumGrid";
 import { scrollToTop } from "../core/dom";
+import { srOriginVars } from "../core/srOrigin";
 import { SkeletonGrid } from "./SkeletonGrid";
 import type { AlbumSummary } from "../core/types";
 
@@ -31,8 +33,22 @@ interface Props {
    * 退出一律向右滑出（关闭这个面板的方向），由 CSS transition 负责。
    */
   navDir?: "push" | "pop";
+  /**
+   * 这一次 `open` 是「从压在它上面的详情返回」，不是「新推开一层」。
+   *
+   * 为 true 时**直接到位**（钉在 open 相位、这两帧禁用过渡），不播入场。
+   * 否则会出现真机反馈的那个画面：详情还在向右退场的同一时刻，
+   * 二级列表又从关闭位滑过来盖一次一级列表 —— 两段动画叠在一起，非常突兀。
+   */
+  instant?: boolean;
   /** 层叠顺序：栈里越靠上的搜索层给的越大（都是 fixed 定位，靠它排先后） */
   zIndex?: number;
+  /**
+   * 这一层是从哪颗标签胶囊「长」出来的（胶囊的屏幕矩形）。只在点标签进来时给：
+   * 关闭位不再是屏幕外的一条，而是缩回胶囊那儿 —— 返回时原路收缩，形成「点的小东西长大又收回」。
+   * 不给则维持原来的从右滑入（作者/登场人物/热词等入口）。
+   */
+  origin?: { x: number; y: number; w: number; h: number } | null;
   kind: SRKind;
   text: string;
   items: AlbumSummary[];
@@ -51,7 +67,9 @@ interface Props {
 export const SearchResultPage = memo(function SearchResultPage({
   open,
   navDir = "push",
+  instant = false,
   zIndex,
+  origin = null,
   kind,
   text,
   items,
@@ -77,9 +95,24 @@ export const SearchResultPage = memo(function SearchResultPage({
    * 用 transition 而非 animation 的关键理由：transition 可被打断并**从当前位移继续**，
    * 所以"入场还没播完就返回"不会硬跳，而是从当前位置平滑滑出。
    */
-  const [phase, setPhase] = useState<"closed" | "positioned" | "open">("closed");
+  const [phase, setPhase] = useState<"closed" | "positioned" | "snap-open" | "open">("closed");
+  /** 用 ref 读：它只该在「open 由 false 变 true 的那一次」生效，不该触发相位机重跑 */
+  const instantRef = useRef(false);
+  instantRef.current = Boolean(instant);
   useEffect(() => {
     if (!open) { setPhase("closed"); return; }
+    /**
+     * 返回路径：`snap-open` = 「sr-positioning（禁过渡）」+「open（目标位）」同时挂，
+     * 于是元素在一帧内直接出现在该在的位置；两帧后回到普通 open 相位恢复过渡能力。
+     * 不这么做的话，transition 会从关闭位一路滑进来 —— 而此刻详情层正在滑出，
+     * 用户看到的就是「二级列表又覆盖了一次一级列表」。
+     */
+    if (instantRef.current) {
+      setPhase("snap-open");
+      let snap2 = 0;
+      const snap1 = requestAnimationFrame(() => { snap2 = requestAnimationFrame(() => setPhase("open")); });
+      return () => { cancelAnimationFrame(snap1); if (snap2) cancelAnimationFrame(snap2); };
+    }
     setPhase("positioned");
     // 双 rAF：第一帧让浏览器按 data-nav 把关闭位真正绘制出来，第二帧再加 .open 触发过渡
     // （单 rAF 时 React 会在同一帧内完成摆位+改类，过渡不会触发）
@@ -96,22 +129,34 @@ export const SearchResultPage = memo(function SearchResultPage({
   useEffect(() => {
     const root = bodyRef.current;
     const el = sentinelRef.current;
-    if (!open || !root || !el || !hasMore || busy) return;
+    /**
+     * 失败后不再自动重试：真实 IntersectionObserver 在 observe() 时会**立即投递一次**相交状态，
+     * 不挡的话「触底 → 请求失败 → busy 落回 false → effect 重建 → 立刻又触发相交」会以 RTT
+     * 为周期无限发请求（本项目 useInfiniteScroll 的失败闩锁就是为这个语义加的，这里补上）。
+     * 重试走底部「加载更多」按钮：ContentView 的 loadSrPage 成功时会把 error 清空，
+     * 观察器随之重新挂上。
+     */
+    if (!open || !root || !el || !hasMore || busy || error) return;
     const io = new IntersectionObserver(
       (entries) => { if (entries.some((e) => e.isIntersecting)) loadMoreRef.current(); },
       { root, rootMargin: "320px 0px" }
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [open, hasMore, busy, items.length]);
+  }, [open, hasMore, busy, items.length, error]);
 
   const label = KIND_META[kind].label;
+  // 生长原点：把胶囊矩形换算成层的 transform-origin / 起始缩放（纯函数，见 core/srOrigin）
+  const originVars = origin ? srOriginVars(origin, typeof window === "undefined" ? 360 : window.innerWidth) : null;
 
   return (
     <section
-      className={"sr-layer" + (phase === "positioned" ? " sr-positioning" : "") + (phase === "open" ? " open" : "")}
+      className={"sr-layer"
+        + (phase === "positioned" || phase === "snap-open" ? " sr-positioning" : "")
+        + (phase === "open" || phase === "snap-open" ? " open" : "")}
       data-nav={navDir}
-      style={zIndex != null ? { zIndex } : undefined}
+      data-origin={originVars ? "1" : undefined}
+      style={{ ...(zIndex != null ? { zIndex } : {}), ...(originVars || {}) } as CSSProperties}
       aria-hidden={!open}
     >
       <header className="sr-head">
@@ -126,7 +171,8 @@ export const SearchResultPage = memo(function SearchResultPage({
         </div>
       </header>
       <div className="sr-body" ref={bodyRef}>
-        {items.length === 0 && error && <div className="card err">{error}</div>}
+        {/* 列表已有内容时也必须提示失败：原来只在空列表渲染，用户点「加载更多」失败后界面毫无反应 */}
+        {error && <div className="card err">{error}</div>}
         {busy && !error && items.length === 0 ? <SkeletonGrid /> : null}
         {!busy && !error && items.length === 0 ? <p className="muted sr-empty">没有找到相关漫画</p> : null}
         <AlbumGrid key={"srg" + coverTick} items={items} onOpen={onOpenAlbum} />

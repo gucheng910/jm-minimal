@@ -150,8 +150,10 @@ export default function ThemeScalePanel() {
       commitAppearance({ ...appearance, [which]: { kind: "image", color: appearance[which].color, imageId: id, dim: appearance[which].dim } });
       if (oldId && oldId !== id) void deleteBgImage(oldId).catch(() => undefined);
       pushToast("背景图片已应用", "ok");
-    } catch {
-      pushToast("图片处理失败，换一张试试", "err");
+    } catch (err) {
+      // 尺寸超限等可读原因原样透出，别一律吞成"处理失败"
+      const msg = err instanceof Error && err.message ? err.message : "图片处理失败，换一张试试";
+      pushToast(msg, "err");
     }
   }
 
@@ -165,6 +167,7 @@ export default function ThemeScalePanel() {
 
   function doSaveProfile() {
     const p = saveProfile(profileName);
+    if (!p) { pushToast("保存失败：本地存储不可用（空间已满或隐私模式）", "err"); return; }
     setProfileName("");
     setProfiles(listProfiles());
     pushToast("已保存档案：" + p.name, "ok");

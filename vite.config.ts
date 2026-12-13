@@ -40,7 +40,14 @@ export default defineConfig(({ mode }) => {
       watch: { ignored: ["**/_archive/**", "**/release/**", "**/release-pc/**", "**/android/app/build/**", "**/dist/**", "**/dist-compat/**"] }
     },
     build: {
-      target: "es2022",
+      /* 🚨 不能是 es2022：README / BUILDING 承诺 modern 包支持 WebView / Chromium 80+，
+         而 es2022 目标会保留 ??= / &&=（Chromium 85 才有）。实测 dist 里有 9 处 ??=、22 处 &&=，
+         80~84 的 WebView 直接语法错误白屏；更糟的是 index.html 的老内核探测只查
+         Promise/fetch/Symbol（80~84 全部通过）→ 连"WebView 版本过低"的提示都不会出现，
+         用户永久停在「加载中…」。降到 chrome80 由 esbuild 自动降级，体积增量可忽略。
+         compat 变体同样受益（它的 modern chunk 也只会被"支持模块"的浏览器加载，
+         而 Chrome 61~93 之间同样不完整支持 es2022）。 */
+      target: ["chrome80", "safari13"],
       outDir: compat ? "dist-compat" : "dist",
       emptyOutDir: true
     },

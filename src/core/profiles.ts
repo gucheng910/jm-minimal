@@ -60,18 +60,20 @@ function readProfilesFile(): Profile[] {
   }
 }
 
-function writeProfilesFile(list: Profile[]): void {
+/** 返回是否真的写进去了：调用方据此向用户报错，不许假报成功（2026-12-12 审查） */
+function writeProfilesFile(list: Profile[]): boolean {
   try {
     localStorage.setItem(UI_KEYS.profiles, JSON.stringify({ version: 1, list } satisfies ProfilesFile));
-  } catch { /* 隐私模式/超额：本次会话内的面板状态仍在，下次启动回落 */ }
+    return true;
+  } catch { return false; }
 }
 
 export function listProfiles(): Profile[] {
   return readProfilesFile();
 }
 
-/** 把当前整套配置存为命名档案（同名后存的排最前；总数封顶，超了丢最旧） */
-export function saveProfile(name: string): Profile {
+/** 把当前整套配置存为命名档案（同名后存的排最前；总数封顶，超了丢最旧）。写失败返回 null，调用方提示用户，不假报成功。 */
+export function saveProfile(name: string): Profile | null {
   const data: Record<string, string> = {};
   for (const key of PROFILE_KEYS) {
     try {
@@ -86,14 +88,17 @@ export function saveProfile(name: string): Profile {
     data,
   };
   const next = [profile, ...readProfilesFile()].slice(0, MAX_PROFILES);
-  writeProfilesFile(next);
+  if (!writeProfilesFile(next)) return null;
   return profile;
 }
 
-/** 应用档案：把快照写回各配置键（快照没有的键删除 = 回到默认），返回是否找到该档案 */
+/** 应用档案：把快照写回各配置键（快照没有的键删除 = 回到默认），返回是否找到该档案。
+ *  中途失败先回滚到应用前快照，不留混合档案（2026-12-12 审查）。 */
 export function applyProfile(id: string): boolean {
   const hit = readProfilesFile().find((p) => p.id === id);
   if (!hit) return false;
+  const backup: Array<[string, string | null]> = [];
+  try { for (const key of PROFILE_KEYS) backup.push([key, localStorage.getItem(key)]); } catch { /* ignore */ }
   try {
     for (const key of PROFILE_KEYS) {
       if (Object.prototype.hasOwnProperty.call(hit.data, key)) localStorage.setItem(key, hit.data[key]);
@@ -101,6 +106,12 @@ export function applyProfile(id: string): boolean {
     }
     return true;
   } catch {
+    try {
+      for (const [key, v] of backup) {
+        if (v === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, v);
+      }
+    } catch { /* 回滚也失败：至少已如实返回 false */ }
     return false;
   }
 }
@@ -153,14 +164,18 @@ export function importProfiles(json: string): ImportProfilesResult {
   const imported: Profile[] = [];
   for (let i = 0; i < root.profiles.length; i++) {
     const p = sanitizeProfile(root.profiles[i], "导入的配置 " + (i + 1));
-    if (!p) continue;
+    // 值为超长被丢空的档案不算可用内容（应用它等于把配置全删回默认）
+    if (!p || Object.keys(p.data).length === 0) continue;
     imported.push({
       ...p,
       id: Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36) + "-" + i,
     });
   }
   if (imported.length === 0) return { ok: false, error: "文件里没有可用的档案内容" };
-  const merged = [...readProfilesFile(), ...imported].slice(0, MAX_PROFILES + MAX_IMPORT_PROFILES);
-  writeProfilesFile(merged);
-  return { ok: true, count: imported.length };
+  // 合并上限与文件内自称的 MAX_PROFILES 对齐（原写 MAX+MAX_IMPORT 可突破封顶、
+  // 下次 saveProfile 又静默切尾吞掉刚导入的）；导入件排最前，截断时先丢最旧的存量。
+  const merged = [...imported, ...readProfilesFile()].slice(0, MAX_PROFILES);
+  if (!writeProfilesFile(merged)) return { ok: false, error: "本地存储空间不足，档案未导入" };
+  const retained = new Set(imported.map((p) => p.id));
+  return { ok: true, count: merged.filter((p) => retained.has(p.id)).length };
 }

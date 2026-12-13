@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { AnimationEvent, TransitionEvent } from "react";
 import { useBackHandler } from "./hooks/useBackHandler";
 import { useRestoreListScroll } from "./hooks/useRestoreListScroll";
 import { forgetListY, recallListPage, rememberListPage, rememberListY } from "./core/listScroll";
-import { navTransition } from "./core/viewTransition";
+import { navTransition, vtAvailable } from "./core/viewTransition";
+import { bindDetailScroller, detailScrollY, setDetailScrollY } from "./core/detailScroll";
 import { isLowFx } from "./core/lowfx";
 import { emit, on } from "./core/bus";
 import { client } from "./core/api";
@@ -21,7 +23,9 @@ import { useAlbumDetail } from "./hooks/useAlbumDetail";
 import { useLoggedIn } from "./hooks/useLoggedIn";
 import CategoryFeed from "./pages/CategoryFeed";
 import WeekRank from "./pages/WeekRank";
-import { albumCoverUrl } from "./ui/AlbumCard";
+import { albumCoverUrl, clearCoverTransitionName, pulseCardLanding } from "./ui/AlbumCard";
+import { coverScreenAt, coverScreenNow, curtainSupported, dropCurtain, revealScreen } from "./core/curtain";
+import { prefersReducedMotion } from "./core/spring";
 import { SearchResultPage } from "./ui/SearchResultPage";
 import type { SRKind } from "./ui/SearchResultPage";
 import { KIND_META } from "./ui/SearchResultPage";
@@ -46,6 +50,25 @@ interface ContentViewProps { initialAction?: string }
 export default function ContentView({ initialAction = "" }: ContentViewProps = {}) {
   const pageMode = initialAction === "categories" ? "categories" : initialAction === "search" ? "search" : "home";
   const [mode, setMode] = useState<Mode>("home");
+  /**
+   * 详情层退场中：给**同一个**详情浮层挂 `.out`（右移滑出），播完才卸载并清详情数据。
+   *
+   * 与上一版的区别：上一版在返回时「另起一份详情组件塞进浮层」，于是同一次提交里要
+   * 重新挂载整屏列表 + 完整第二份详情页，动画窗口（290ms 墙钟）被这次挂载吃光 → 真机表现为
+   * 「没有动画的硬切」。现在列表常驻、详情浮层也一直挂着，退场只是给已在屏上的元素加一个 class，
+   * 没有任何挂载成本，动画起点与点击时刻对齐。
+   */
+  const [detailLeaving, setDetailLeaving] = useState(false);
+  /** 详情层入场动画（仅在这次导航**不会**走 View Transitions 时置位，见 openDetail） */
+  const [detailEnter, setDetailEnter] = useState(false);
+  const detailLayerRef = useRef<HTMLDivElement | null>(null);
+  const detailLeavingRef = useRef(false);
+  detailLeavingRef.current = detailLeaving;
+  /** ref 回调必须稳定：否则每次渲染 React 都会先解绑再绑定，滚动容器会瞬间丢失 */
+  const setDetailLayerRef = useCallback((el: HTMLDivElement | null) => {
+    detailLayerRef.current = el;
+    bindDetailScroller(el);
+  }, []);
   // ---- 页面栈（导航的唯一真相）----
   // 详情层与搜索层放进同一个栈，栈顶 = 当前屏幕，返回 = 弹一层：
   //   列表 → 详情A → 搜索X → 详情B → 搜索Y
@@ -58,6 +81,17 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
   const [leaving, setLeaving] = useState<SearchScreen | null>(null);
   /** 这次露出的方向：push=新层从右拉入 / pop=被露出的层从左归位（进入动效的反方向） */
   const [srNavDir, setSrNavDir] = useState<"push" | "pop">("push");
+  /**
+   * 「这次要让哪一层搜索层**直接到位**」：从压在其上的详情返回时置为该层 id。
+   * 只在紧接着的那一次 open 生效，随后自动清掉（见下方 effect），
+   * 否则同一层下次被真正推入时也会被吞掉入场动画。
+   */
+  const [srInstantId, setSrInstantId] = useState(0);
+  useEffect(() => {
+    if (!srInstantId) return;
+    const t = window.setTimeout(() => setSrInstantId(0), 300);
+    return () => window.clearTimeout(t);
+  }, [srInstantId]);
   const navIdRef = useRef(0);
   const leavingTimerRef = useRef(0);
   /**
@@ -86,9 +120,15 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     // 栈里那层详情的快照一并刷新（避免返回时拿到旧数据）
     onDetailChanged: (next) => {
       if (!next) return;
+      // 详情切章/阅读器落话都会改变 detail.id（合法变化）；按 id 匹配永远 miss，
+      // 返回时 syncDetailTo 会把详情静默打回旧章。改为无条件 patch 最靠上的详情层
+      //（2026-12-12 审查）。
       setScreens((s) => {
-        const hit = s.find((x) => x.k === "detail" && String(x.snap.id) === String(next.id));
-        return hit ? patchScreen(s, hit.id, { snap: next }) : s;
+        // 从栈顶往下找第一个详情层
+        for (let i = s.length - 1; i >= 0; i--) {
+          if (s[i].k === "detail") return patchScreen(s, s[i].id, { snap: next });
+        }
+        return s;
       });
     },
     // 阅读数据取不到 → 退回详情（只在"读者还停在详情/阅读器"时退；已经回列表就别拽回来）
@@ -123,6 +163,10 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
 
   // 搜索页在前台时锁住底层详情页的滚动（搜索页自带滚动容器）
   useBodyScrollLock(srOpen);
+  // 详情浮层在前台时锁住底层列表：浮层自带滚动容器，老内核没有 overscroll-behavior，
+  // 滚到头会把背后的列表一起带着滚（列表位置就是"返回后停在哪"，必须钉死）。
+  // 退场途中也保持锁：动画播完前列表不该被拖动。
+  useBodyScrollLock(mode === "detail" || detailLeaving);
   // 兜底：把"活层 id 集合"对齐到已提交的栈（真正的时效性靠派发时的 markLive，
   // 这里只负责兜住冷启动 / 直接 setScreens 这类没走 markLive 的路径）
   useEffect(() => {
@@ -153,7 +197,7 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     else void home.loadRandom();
   }
 
-  // 离开详情页的序号：每次 exitDetail/exitWeek 递增，进入详情页时同步递增
+  // 离开详情页的序号：每次离开详情/周榜递增，进入详情页时同步递增
   // 用于在离开后拦截仍在运行的 getAlbum/getAlbumComments 回调
   const commentReqIdRef = useRef(0);
 
@@ -198,9 +242,23 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
   // 页数记忆（与像素位置同一把锁）：切 tab 重挂载后列表只回第一页，光有像素位置滚不到——
   // 恢复前要先把页数补齐到离开时那一页（见下方 useRestoreListScroll 的 onNeedMore）。
   // 详情往返不卸载 ContentView、feed 状态还在，这条是无操作；切 tab/冷启动重挂载才生效。
-  useEffect(() => { rememberListPage("home", home.page); }, [home.page]);
-  useEffect(() => { rememberListPage("categories", cat.page); }, [cat.page]);
-  useEffect(() => { rememberListPage("search", search.page); }, [search.page]);
+  // ⚠️ 挂载首帧的 page 初值都是 1：必须跳过，否则会把存好的页数冲成 1，恢复时
+  // recallListPage 拿到 1、onNeedMore 永不补页（2026-12-12 审查）。
+  const homePageMountedRef = useRef(false);
+  const catPageMountedRef = useRef(false);
+  const searchPageMountedRef = useRef(false);
+  useEffect(() => {
+    if (!homePageMountedRef.current) { homePageMountedRef.current = true; return; }
+    rememberListPage("home", home.page);
+  }, [home.page]);
+  useEffect(() => {
+    if (!catPageMountedRef.current) { catPageMountedRef.current = true; return; }
+    rememberListPage("categories", cat.page);
+  }, [cat.page]);
+  useEffect(() => {
+    if (!searchPageMountedRef.current) { searchPageMountedRef.current = true; return; }
+    rememberListPage("search", search.page);
+  }, [search.page]);
 
   /**
    * mode 回到 home 时恢复列表位置。
@@ -231,6 +289,12 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     });
   }, []);
 
+  /**
+   * 标签胶囊 → 搜索层的「生长原点」：id 是那一层的 screen id，rect 是胶囊当时的屏幕矩形。
+   * 只有点标签进来的那一层有；作者/登场人物、分类页热词等入口没有原点，仍走原来的从右滑入。
+   */
+  const srOriginRef = useRef<{ id: number; rect: { x: number; y: number; w: number; h: number } } | null>(null);
+
   /** 清空整条页面栈（离开详情页 / 回首页 / 切到别的 tab 时调用） */
   function clearNav() {
     markLive([]);
@@ -239,11 +303,110 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     setScreens([]);
   }
 
+  /** 熄灯这套动效能不能跑：要在真实 DOM 上、非低配、且没开「减少动态效果」 */
+  function canCurtain(): boolean {
+    return curtainSupported() && !isLowFx() && !prefersReducedMotion();
+  }
+
+  /**
+   * 揭幕时机（v3.20）：**等换屏后的那棵树真正提交**再揭开，而不是数固定的帧数。
+   *
+   * 下面那个依赖 `mode` 的 effect 天然晚于子组件挂载 —— 慢设备上阅读器要 300ms 才画出来，
+   * 固定等两帧会在半成品上揭幕（先黑、再闪一下骨架）；用提交信号则是「画好了才开灯」，
+   * 快设备上也不会白等。
+   */
+  const revealPendingRef = useRef(false);
+  const revealTimerRef = useRef(0);
+  /**
+   * 一次「熄灯换屏」正在途中（包含 200ms 扩圈与 160ms 揭幕）。
+   * 期间忽略重复的进出请求 —— 否则第二下会把已经黑掉的幕布重置成 scale(0)，
+   * 等于在换屏途中把阅读器闪一下（真机上表现为「黑一下又回来」）。
+   */
+  const curtainSwappingRef = useRef(false);
+  /** 标记「这次换屏后要揭幕」，并挂一个 1.2s 兜底：换屏没成功也绝不留黑屏 */
+  function armReveal(): void {
+    if (revealPendingRef.current) return; // 已经在等揭幕：别重置兜底计时（连点返回时会被调两次）
+    revealPendingRef.current = true;
+    if (revealTimerRef.current) window.clearTimeout(revealTimerRef.current);
+    revealTimerRef.current = window.setTimeout(() => {
+      revealTimerRef.current = 0;
+      if (!revealPendingRef.current) return;
+      revealPendingRef.current = false;
+      curtainSwappingRef.current = false;
+      void revealScreen(120);
+    }, 1200);
+  }
+  useEffect(() => {
+    if (!revealPendingRef.current) return;
+    revealPendingRef.current = false;
+    curtainSwappingRef.current = false;
+    if (revealTimerRef.current) { window.clearTimeout(revealTimerRef.current); revealTimerRef.current = 0; }
+    // 一帧：让刚提交的那棵树画出首帧，再淡出幕布（同一帧里揭幕会露出半成品）
+    requestAnimationFrame(() => { void revealScreen(160); });
+  }, [mode]);
+
+  /**
+   * 进阅读器：从点击点「熄灯」——黑圆扩满屏幕后才换屏，然后在黑底上揭幕露出骨架。
+   *
+   * 为什么值得：阅读器是黑底场景，「关灯」是它的物理隐喻（见 core/curtain 的文件头）。
+   * 低配 / 减少动态效果 / 环境不支持时直接切屏，行为与改造前逐字一致。
+   */
+  function enterReader(pt?: { x: number; y: number }) {
+    if (curtainSwappingRef.current) return; // 熄灯途中再点：忽略（见 curtainSwappingRef）
+    // startRead 返回 false = 详情明确「付费未购」（已弹提示）：不要切到阅读器，否则先闪一下空阅读器
+    if (!album.startRead()) return;
+    if (!canCurtain()) { setMode("reader"); return; }
+    curtainSwappingRef.current = true;
+    const vw = window.innerWidth || 360;
+    const vh = window.innerHeight || 640;
+    const x = pt ? Math.min(Math.max(pt.x, 0), vw) : vw / 2;
+    const y = pt ? Math.min(Math.max(pt.y, 0), vh) : vh * 0.62;
+    // 200ms 盖满：比 220 短一拍，总感知时长（盖满 + 一帧 + 160ms 揭幕）压在 0.4s 内
+    void coverScreenAt(x, y, 200).then(() => {
+      // 等待期间用户可能已经返回/切走：别把阅读器硬塞进来
+      if (modeRef.current !== "detail") { curtainSwappingRef.current = false; void revealScreen(120); return; }
+      armReveal();
+      setMode("reader");
+    });
+  }
+
   function exitReaderToDetail() {
-    album.setRead(null);
-    setMode("detail");
-    // 阅读器滚动很长：回到详情需先回到页面顶部（进度已由阅读器自行保存，不影响）
-    requestAnimationFrame(() => window.scrollTo(0, 0));
+    if (curtainSwappingRef.current) return; // 熄灯途中再按返回：忽略
+    const back = () => {
+      album.setRead(null);
+      setMode("detail");
+      // 阅读器滚动很长：回到详情需先回到页面顶部（进度已由阅读器自行保存，不影响）
+      // ⚠️ 详情是独立浮层，滚的是它自己的容器（core/detailScroll），不是 window
+      requestAnimationFrame(() => setDetailScrollY(0));
+    };
+    if (!canCurtain()) { back(); return; }
+    curtainSwappingRef.current = true;
+    // 「灯亮」：阅读器本来就是黑的，先**瞬间**压黑（看不出跳变），切回详情后再把黑幕淡掉 ——
+    // 纸色从黑里显影出来，是进场「熄灯」的严格倒放。揭幕同样等详情树提交。
+    coverScreenNow();
+    armReveal();
+    back();
+  }
+
+  // 组件卸载兜底：别把一块黑留在屏上（进场途中切 tab / 报错重置都走这里）
+  useEffect(() => () => {
+    if (revealTimerRef.current) { window.clearTimeout(revealTimerRef.current); revealTimerRef.current = 0; }
+    dropCurtain();
+  }, []);
+
+  /**
+   * 摘掉**详情浮层侧**的共享元素命名（封面 jm-cover / 标题 jm-title）。
+   *
+   * 为什么每次压栈前都要摘：搜索层压在详情上时，旧详情仍然挂载 —— 它那份命名会和
+   * 被点卡片刚挂上的新命名**重名**，浏览器看到同名元素就跳过整段 View Transition（硬切），
+   * 连推拉和顶栏都不动。返回列表时也要摘，理由相同（列表常驻）。
+   */
+  function clearDetailTransitionNames(): void {
+    const layer = detailLayerRef.current;
+    if (!layer) return;
+    try {
+      layer.querySelectorAll<HTMLElement>(".d-cover, .d-title").forEach((el) => el.style.setProperty("view-transition-name", ""));
+    } catch { /* ignore */ }
   }
 
   /** 复制 JM 号（详情页按钮） */
@@ -282,7 +445,9 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
       .then((c) => { if (commentReqIdRef.current === reqId) album.setComments(c); })
       .catch(() => { /* 评论拉取失败不影响详情页 */ });
     const y = d.scroll;
-    requestAnimationFrame(() => window.scrollTo(0, y));
+    // 详情层一直挂载（只是换了一屏数据），它的滚动容器可以直接摆位；
+    // 真正的兜底是下面那个 useLayoutEffect（按屏 id 摆位，赶在绘制之前）
+    requestAnimationFrame(() => setDetailScrollY(y));
   }
 
   /**
@@ -293,7 +458,8 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     if (modeRef.current !== "detail") return st;
     const cur = lastDetail(st);
     if (!cur) return st;
-    const y = window.scrollY;
+    // ⚠️ 详情页是独立滚动浮层：读 window.scrollY 拿到的是背后列表的位置
+    const y = detailScrollY();
     return y === cur.scroll ? st : patchScreen(st, cur.id, { scroll: y });
   }
 
@@ -316,6 +482,14 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
       setSrNavDir("push");
     } else {
       setSrNavDir("pop");
+      /**
+       * 🚨 从「压在搜索层上面的详情」返回：搜索层必须**原地出现**。
+       * 原来只靠 open 从 false 翻回 true，于是 SearchResultPage 会重播一次入场过渡
+       * （而且方向是 pop = 从左滑入）—— 详情正在向右退场的同一时刻，
+       * 用户看到二级列表又滑过来盖了一次一级列表。这里把该层标记为 instant。
+       */
+      const nextTop = rest.length ? rest[rest.length - 1] : null;
+      if (nextTop && nextTop.k === "search") setSrInstantId(nextTop.id);
     }
 
     markLive(rest);
@@ -324,23 +498,38 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     if (rest.length === 0) {
       // 栈空 = 回到底层列表
       if (lastDetail(st) || modeRef.current === "detail") {
-        // 之前展示的是详情 → 整屏反向推拉（详情页右移滑出，列表页回到原位并恢复滚动）
-        // 共享元素返回：给底层列表中对应卡片的封面框补同名（详情头图的命名在卸载前一直在）；900ms 后清除
-        try {
-          const aid = (popped as { snap?: { id?: unknown } }).snap?.id;
-          if (aid !== undefined && aid !== null && !isLowFx() && "startViewTransition" in document) {
-            const box = document.querySelector<HTMLElement>('[data-album-id="' + String(aid) + '"] .thumb-box');
-            if (box) {
-              box.style.setProperty("view-transition-name", "jm-cover");
-              window.setTimeout(() => { box.style.setProperty("view-transition-name", ""); }, 900);
-            }
-          }
-        } catch { /* ignore */ }
-        navTransition("pop", () => {
+        // 之前展示的是详情 → 详情浮层右移滑出，列表在它下面**原样不动**。
+        //
+        // 手动退场（不走 View Transitions）：详情与列表都常驻，没有"重新挂载 + 滚动恢复"，
+        // 也就没有任何一帧会出现"列表在顶部再跳回原位"；退场只是给已在屏上的浮层加一个 class，
+        // 动画起点与点击时刻对齐，不受挂载耗时影响。
+        const reduceMotion = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        // 退场前把两侧的 jm-cover 命名都摘掉：列表常驻之后，卡片与详情头图会同时存在，
+        // 退场途中用户再点一张卡片（列表可点）会让下一次 push 的 VT 判定重名而整段跳过。
+        clearCoverTransitionName();
+        clearDetailTransitionNames();
+        /**
+         * 详情滑出收尾（.detail-layer.out 的 transform 是 --t-nav 280ms）后，
+         * 让被点的那张卡片「接住」封面：一次性 1.5% 收拢（见 AlbumCard.pulseCardLanding）。
+         * 低配 / reduce 不做 —— 那两种情况下详情是瞬切的，没有「飞回来」可接。
+         */
+        if (!isLowFx() && !reduceMotion) {
+          const landId = lastDetail(st)?.snap.id;
+          if (landId != null) window.setTimeout(() => { try { pulseCardLanding(landId); } catch { /* ignore */ } }, 300);
+        }
+        if (isLowFx() || reduceMotion) {
           album.set(null);
           album.leave(); // 作废仍在执行的详情请求（防止回包干扰滚动恢复）
+          setDetailEnter(false);
           setMode("home");
-        });
+        } else {
+          album.leave(); // 作废在途详情请求；数据先不 null，浮层还要播完退场
+          // 入场动画还没播完就返回：先摘掉 .enter，否则 keyframes 的 fill 会一直按住 transform，
+          // 退场的 transition 抢不到这个属性
+          setDetailEnter(false);
+          setDetailLeaving(true); // 浮层挂 .out → transform 滑出；收尾见 finishDetailExit
+          setMode("home");
+        }
         setSrNavDir("push");
       } else {
         // 底层本来就是列表（分类页/搜索 tab 点标签打开搜索层的场景）：只让搜索层自己滑出，不叠加整屏转场
@@ -351,8 +540,11 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     syncDetailTo(rest);
   }
 
-  /** 详情页作者/标签 → 压入一层只读搜索结果页（压在当前详情之上） */
-  function openSpecialSearch(kind: SRKind, text: string) {
+  /**
+   * 详情页作者/标签 → 压入一层只读搜索结果页（压在当前详情之上）。
+   * `origin` = 被点标签胶囊的屏幕矩形：搜索层从它「生长」出来（关掉时缩回同一处）。
+   */
+  function openSpecialSearch(kind: SRKind, text: string, origin?: { x: number; y: number; w: number; h: number }) {
     const q = text.trim();
     if (!q) return;
     if (tapLocked()) return; // 连点同一处标签不重复压层
@@ -363,6 +555,8 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     };
     const next = pushScreen(withDetailScrollSaved(screensRef.current), scr);
     markLive(next); // 先登记 id 再发请求：命中缓存的秒回包不会被误判成过期
+    // 只有点标签（带原点）才有「生长」入场；其余入口按老路从右滑入
+    srOriginRef.current = origin ? { id, rect: origin } : null;
     setScreens(next);
     setSrNavDir("push");
     void loadSrPage(id, q, kind, 1);
@@ -457,6 +651,53 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
   catRef.current = cat;
   const albumRef = useRef(album);
   albumRef.current = album;
+
+  /** 详情层退场收尾：摘掉 .out，mode 仍是 home 才清详情数据（退场途中又进了新详情时不误清） */
+  const finishDetailExit = useCallback(() => {
+    setDetailLeaving(false);
+    if (modeRef.current === "home") albumRef.current.set(null);
+  }, []);
+
+  /**
+   * 退场收尾的兜底定时器。
+   *
+   * 从「.out 已提交」起算（不是从点击那一刻起算）：transitionend 在元素被 display:none、
+   * 动画被打断、老内核事件不冒泡等情况下可能永远不来，必须有兜底；
+   * 而 460ms 对 280ms 的动画留足了余量，正常路径上 transitionend 早就先到了。
+   */
+  useEffect(() => {
+    if (!detailLeaving) return;
+    const t = window.setTimeout(finishDetailExit, 460);
+    return () => window.clearTimeout(t);
+  }, [detailLeaving, finishDetailExit]);
+
+  /** transitionend 只认浮层自己的 transform（子元素冒泡上来的不算） */
+  const onDetailTransitionEnd = useCallback((e: TransitionEvent<HTMLDivElement>) => {
+    if (!detailLeavingRef.current) return;
+    if (e.target !== e.currentTarget) return;
+    if (e.propertyName !== "transform") return;
+    finishDetailExit();
+  }, [finishDetailExit]);
+
+  /** 无 VT 内核的入场动画播完：摘掉 .enter，之后的退场改由 transition 接管 */
+  const onDetailAnimationEnd = useCallback((e: AnimationEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
+    setDetailEnter(false);
+  }, []);
+
+  /**
+   * 详情层挂载 / 换屏后把滚动位置摆正。
+   *
+   * 必须用 layout effect：浮层在 mode 切到 detail 的那一次提交里才挂载，
+   * 而 `window.scrollTo(0,0)` 那种写法在非 flushSync 路径下会赶在提交之前执行 →
+   * 打到**列表**身上（列表位置被清零，返回后停在顶部）。
+   * 这里在 DOM 就位之后、浏览器绘制之前写浮层自己的 scrollTop，任何时序都不会误伤列表。
+   */
+  useLayoutEffect(() => {
+    if (mode !== "detail") return;
+    const d = lastDetail(screensRef.current);
+    setDetailScrollY(d ? d.scroll : 0);
+  }, [mode, shownDetail?.id]);
   /** openDetail 定义在下方（const + useCallback），依赖数组里直接引用会撞上 TDZ，所以也走 ref */
   const openDetailRef = useRef<(a: AlbumSummary, from?: "list" | "search") => void>(() => { /* 挂载后立即被覆盖 */ });
   /** openWeek 是函数声明（会提升），可以直接镜像 */
@@ -693,6 +934,12 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
 
   // from="list"：从任意列表进入（整栈重置）；from="search"：从搜索层的结果点进（详情层压在搜索层之上）
   const openDetail = useCallback(async (item: AlbumSummary, from: "list" | "search" = "list") => {
+    /**
+     * 退场途中（280ms 右滑）再点下一张卡：此刻详情层正停在 translateX(约 50%)，
+     * 新转场的"旧页面快照"会抓到**列表 + 半张悬在屏幕外的详情页**。
+     * 直接忽略这一下 —— 松手后再点一次即可，比拍一张脏快照好。
+     */
+    if (detailLeavingRef.current) return;
     // 从搜索层点进是「压栈」：连点两张卡片会压两层，返回时先退回上一部（错乱）。这里挡掉连点。
     // from="list" 是整栈替换（幂等），不加锁，避免影响正常快速操作。
     if (from === "search" && tapLocked()) return;
@@ -704,6 +951,8 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     // mode === "home" 恰好等价于"底部那个基础列表分支正在显示"（首页 / 分类 / 搜索 tab 都是 home），
     // 同时也排除了周榜页（mode === "week"）这个同类污染源。
     if (from === "list" && modeRef.current === "home") saveScrollTarget(window.scrollY);
+    // 旧详情的 jm-cover / jm-title 必须先摘（搜索层压详情时两者会同时在快照里 → 重名 → 整段 VT 跳过）
+    clearDetailTransitionNames();
     // 乐观渲染：用列表页已有摘要立刻展示详情页，不等 API
     const snapshot = { ...item, name: item.name || "" } as unknown as AlbumDetail;
     let reqId = 0;
@@ -720,20 +969,45 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
         const next = pushScreen(withDetailScrollSaved(screensRef.current), scr);
         markLive(next);
         setScreens(next);
+        // 又要压一层详情了：上一次的「直接到位」标记必须作废，否则它会在
+        // 300ms 内误作用到"下一次从详情返回"的那一层上（该播的入场被吞掉）。
+        setSrInstantId(0);
       }
       setSrNavDir("push");
       setMode("detail");
+      /**
+       * 🚨 共享元素重名会**让整段 View Transition 被浏览器跳过**（实测：快照里出现两个
+       * `jm-cover` 时动画条数归零，页面直接硬切，连推拉和顶栏都不动）。
+       *
+       * 为什么现在才会重名：列表已改成「详情期间常驻」，被点的卡片在 click 时就已经挂上
+       * `jm-cover`（见 AlbumCard.nameCoverForTransition），而详情头图加载后也会挂同一个名字，
+       * 两者在**新快照**里同时存在 → 重名 → 跳过。
+       *
+       * 这里的位置正是解药：本函数跑在 startViewTransition 的 update 回调里 ——
+       * **旧快照已经拍完**（卡片的名字还有效，morph 的起点在），**新快照还没拍**。
+       * 此刻摘掉列表侧的名字，新状态就只剩详情头图一个，配对成功。
+       */
+      clearCoverTransitionName();
       // 详情页真正渲染出来的这一刻通知外壳：可以把收藏/足迹浮层藏到后面了。
       // 不能在点击瞬间就藏 —— 那 120ms 里详情还没出来，中间会先露一下主页。
+      // 上一版退场还没播完就又点进来：同一个浮层直接摘掉 .out，从当前位移滑回原位（transition 可打断）
+      setDetailLeaving(false);
       emit("jm:detailOpened");
-      // 新页从顶部开始（列表位置已由 saveScrollTarget 记进 core/listScroll，返回时恢复）
-      window.scrollTo(0, 0);
+      // ⚠️ 这里**不能**再写 window.scrollTo(0, 0)：
+      //    详情浮层的滚动位置由上面那个 useLayoutEffect 摆正（它才认得浮层自己的滚动容器）；
+      //    在非 flushSync 路径下此刻浮层还没提交，写 window 会把**列表**滚到顶部。
     };
+    // 这次导航会不会真的走 View Transitions：不会（老内核 / 低配 / 减少动态效果 / 页面不可见）
+    // 就自己给详情层补一段 CSS 入场动画，否则老内核上「进入详情」永远是瞬切。
+    const manualEnter = !vtAvailable();
+    setDetailEnter(manualEnter);
     // 列表 → 详情、搜索结果 → 详情，都走同一套推拉转场（旧页后退、新页从右滑入）。
     // 必须 await：转场回调是异步执行的，若不等它落地就发起请求，
     // 响应可能先回来并被随后的乐观快照覆盖（详情页会缺标签/简介）
     await navTransition("push", enterDetail);
-    if (from !== "list") requestAnimationFrame(() => window.scrollTo(0, 0));
+    // 兜底：animationend 丢失（元素被卸载 / 老内核）时也要把 .enter 摘掉，
+    // 否则详情层会停在动画末帧的 fill 状态上、后续退场的 transition 被它压住。
+    if (manualEnter) window.setTimeout(() => setDetailEnter(false), 420);
     // 并行拉取完整详情 + 评论（reqId 守卫在 hook 内，离开/切章后自动丢弃回包）
     await album.load(item.id, reqId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -744,6 +1018,11 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
 
   /** 搜索结果页里的卡片点击 → 详情页（背后保留搜索页） */
   const openAlbumFromSearch = useCallback((a: AlbumSummary) => { void openDetail(a, "search"); }, [openDetail]);
+  /**
+   * 详情页「相关漫画」的 onOpen 必须 useCallback 稳定：内联箭头每次渲染都是新身份，
+   * 会把 AlbumGrid 与 12 张 AlbumCard 的 memo 全部击穿（每次详情重渲 = 12 张卡全量重渲）。
+   */
+  const openRelated = useCallback((a: AlbumSummary) => { void openDetail(a, "list"); }, [openDetail]);
 
   const logged = useLoggedIn();
 
@@ -774,9 +1053,11 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
           key={"sr" + s.id}
           open={s.id === openSearchId}
           navDir={srNavDir}
+          instant={s.id === srInstantId}
           zIndex={200 + i}
           kind={s.srKind}
           text={s.text}
+          origin={srOriginRef.current && srOriginRef.current.id === s.id ? srOriginRef.current.rect : null}
           items={s.items}
           busy={s.busy}
           error={s.error}
@@ -805,6 +1086,8 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
         onIssueChange={week.setIssue}
         onTypeChange={week.setType}
         onLoad={() => { void week.load(week.issue, week.type, 1, true); }}
+        onLoadMore={week.loadMore}
+        hasMore={week.hasMore}
         onOpenAlbum={openDetail}
         onBack={() => { week.reset(); setMode("home"); }}
       />
@@ -813,43 +1096,10 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
     );
   }
 
-  if (mode === "detail" && shownDetail && album.detail) {
-    return (
-      <>
-      {/* key 必须固定：否则 React 会把首页列表的 DOM 节点（含下拉刷新指示器）复用成本卡片，
-          下拉刷新遗留的 180ms 定时器随后把 display:none 打到详情页上 → 白屏 */}
-      <div key="detail-page" className={"page-push" + (srOpen ? " pushed" : "")} aria-hidden={srOpen}>
-      <AlbumDetailPage
-        detail={album.detail}
-        logged={logged}
-        busy={album.busy}
-        comments={album.comments}
-        commentTotal={album.commentsTotal}
-        commentHasMore={album.commentsHasMore}
-        commentLoadingMore={album.commentsLoadingMore}
-        commentText={album.commentText}
-        backLabel={isSearch(screens[screens.length - 2] ?? null) ? "返回搜索结果" : "返回列表"}
-        onBack={goBack}
-        onCopyId={copyJmId}
-        onOpenAuthor={(a) => openSpecialSearch("author", a)}
-        onOpenTag={(t) => openSpecialSearch("tag", t)}
-        onOpenActor={(a) => openSpecialSearch("character", a)}
-        onOpenRelated={(a) => { void openDetail(a, "list"); }}
-        onSwitchChapter={(id) => { void album.switchChapter(id); }}
-        onBuy={() => { void album.buy(); }}
-        onToggleFavorite={() => { void album.toggleFavorite(); }}
-        // startRead 返回 false = 详情明确"付费未购"（已弹提示）：这时**不要**切到阅读器，
-        // 否则会先闪一下空阅读器再被打回来（旧行为）
-        onRead={() => { if (album.startRead()) setMode("reader"); }}
-        onCommentChange={album.setCommentText}
-        onSubmitComment={() => { void album.submitComment(); }}
-        onLoadMoreComments={() => { void album.loadMoreComments(); }}
-      />
-      </div>
-      {searchLayer}
-      </>
-    );
-  }
+  // ⚠️ 详情不再走「mode === "detail" 就整屏换掉列表」的提前 return：
+  //    列表与详情现在是**同时挂载**的（详情 = 盖在列表上的固定浮层），见下方 detailLayer。
+  //    这是本次改写的核心：返回时列表不重新挂载、不重播入场动画、不需要恢复滚动，
+  //    详情退场只是给一个已在屏上的元素加 class —— 没有任何一帧会露馅。
 
   if (mode === "reader" && album.read) {
     const d = album.detail;
@@ -879,6 +1129,58 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
   // （App 侧对 jm:goto 的订阅与 core/bus 里的事件类型保持不动；独立周榜页 mode === "week" 也照旧保留，
   //   仍可由 jm:nav "ranking" 触发。）
 
+  /**
+   * 详情层：盖在列表上的固定浮层，**自带滚动容器**。
+   *
+   *  · 正常态（mode === "detail"）：浮层在前台，底层列表被 body 滚动锁钉在原位；
+   *  · 退场态（detailLeaving）：同一个元素挂 `.out` 右移滑出，露出一直在原位的列表；
+   *  · 入场态（detailEnter）：仅在这次导航不会走 View Transitions 时挂 CSS 入场动画。
+   *
+   * key 固定为 "detail-page"：否则 React 可能把列表的 DOM 节点复用成详情层
+   * （下拉刷新遗留的定时器会把 display:none 打到详情上 → 白屏）。
+   */
+  const detailData = album.detail;
+  const detailVisible = !!detailData && (mode === "detail" ? !!shownDetail : detailLeaving);
+  const detailLayer = detailVisible && detailData ? (
+    <div
+      key="detail-page"
+      ref={setDetailLayerRef}
+      className={"detail-layer page-push" + (srOpen ? " pushed" : "") + (detailLeaving ? " out" : "") + (detailEnter ? " enter" : "")}
+      aria-hidden={srOpen || detailLeaving || undefined}
+      onTransitionEnd={onDetailTransitionEnd}
+      onAnimationEnd={onDetailAnimationEnd}
+    >
+      <AlbumDetailPage
+        detail={detailData}
+        logged={logged}
+        busy={album.busy}
+        buying={album.buying}
+        comments={album.comments}
+        commentTotal={album.commentsTotal}
+        commentHasMore={album.commentsHasMore}
+        commentLoadingMore={album.commentsLoadingMore}
+        commentError={album.commentsError}
+        onRetryComments={() => { if (detailData) void album.loadComments(detailData.id); }}
+        commentText={album.commentText}
+        backLabel={isSearch(screens[screens.length - 2] ?? null) ? "返回搜索结果" : "返回列表"}
+        onBack={goBack}
+        onCopyId={copyJmId}
+        onOpenAuthor={(a) => openSpecialSearch("author", a)}
+        onOpenTag={(t, o) => openSpecialSearch("tag", t, o)}
+        onOpenActor={(a) => openSpecialSearch("character", a)}
+            onOpenRelated={openRelated}
+        onSwitchChapter={(id) => { void album.switchChapter(id); }}
+        onBuy={() => { void album.buy(); }}
+        onToggleFavorite={() => { void album.toggleFavorite(); }}
+        // startRead 里的付费判定在 enterReader 内完成；这里额外带上点击点，供「熄灯」圆从它扩开
+        onRead={enterReader}
+        onCommentChange={album.setCommentText}
+        onSubmitComment={() => { void album.submitComment(); }}
+        onLoadMoreComments={() => { void album.loadMoreComments(); }}
+      />
+    </div>
+  ) : null;
+
   if (pageMode === "search") {
     return (
       <>
@@ -892,6 +1194,7 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
         hasMore={search.hasMore}
         busy={search.busy}
         error={search.error}
+        onRetry={search.submit}
         searched={search.searched}
         hotTags={search.hotTags}
         hotErr={search.hotErr}
@@ -910,6 +1213,7 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
         onOpenAlbum={openDetail}
       />
       {searchLayer}
+      {detailLayer}
       </>
     );
   }
@@ -941,6 +1245,7 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
         onPickTerm={(term) => openSpecialSearch("tag", term)}
       />
       {searchLayer}
+      {detailLayer}
       </>
     );
   }
@@ -973,6 +1278,14 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
               onLoad={() => { void week.load(week.issue, week.type, 1, true); }}
               onOpenAlbum={openDetail}
             />
+          ) : week.error ? (
+            /* 拉取失败时原来永远停在骨架屏：error 只在 WeekRank 内部渲染，而 WeekRank
+               在 payload 为 null 时根本不会被渲染。给一个可重试的错误态。 */
+            <div className="state-box">
+              <p className="state-title">周榜加载失败</p>
+              <p className="state-desc">线路可能不稳定，重试一下或稍后再看</p>
+              <button className="btn soft sm" onClick={() => { void week.open(); }}>重试</button>
+            </div>
           ) : <SkeletonGrid />)
           : undefined}
         onPickFeed={pickHomeFeed}
@@ -983,6 +1296,7 @@ export default function ContentView({ initialAction = "" }: ContentViewProps = {
       />
     </PullToRefresh>
     {searchLayer}
+    {detailLayer}
     </>
   );
 }

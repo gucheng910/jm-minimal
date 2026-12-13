@@ -60,8 +60,14 @@ export interface PixelFrame {
 export function readFrame(canvas: PixelCanvas): PixelFrame | null {
   const ctx = ctx2d(canvas);
   if (!ctx) return null;
-  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  return { img, data: img.data, w: canvas.width, h: canvas.height };
+  try {
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    return { img, data: img.data, w: canvas.width, h: canvas.height };
+  } catch {
+    // 污染画布（跨域图未带 CORS 头时 getImageData 抛 SecurityError）：
+    // 返回 null 让调用方按「修不了」处理，而不是让异常穿透同步路径（2026-12-12 审查）。
+    return null;
+  }
 }
 
 /** 把算完的整页像素写回画布（一次 putImageData） */

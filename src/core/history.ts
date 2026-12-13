@@ -23,7 +23,16 @@ export interface HistoryEntry {
 }
 
 const KEY = UI_KEYS.history;
-export const HISTORY_MAX = 50;
+/**
+ * 本地足迹上限（**按书**算，连载多话只占一条）。
+ *
+ * 原来是 50：一个常看的读者两三周就能把最早的记录挤掉，而"足迹里找不到上次看的书"
+ * 属于**没法回滚的数据丢失**（本机只剩截断后的数组）。服务端的 /watch_list 一直
+ * 没接（api.getWatchHistory 写好了但没人调用），所以本地这条线先把容量放开。
+ * 300 条 × 约 350 B ≈ 100 KB，远低于 localStorage 5 MB 的配额；
+ * 渲染侧由 LibPage 分段加载，不会一次往 DOM 里挂 300 张卡。
+ */
+export const HISTORY_MAX = 300;
 
 /** 存储里的原始条目：可能是 v2（HistoryEntry），也可能是 v1（AlbumSummary，无 bookId/lastReadAt） */
 interface RawEntry {

@@ -95,7 +95,8 @@ export function useSearchFeed(onRedirectAid: (aid: string | number) => void, onS
       setItems(next);
       setPage(p);
       setTotal(totalNum);
-      setHasMore(next.length < totalNum);
+      // 空页（content=[]）时不能判 hasMore=true，否则页码无限递增（2026-12-12 审查）
+      setHasMore(content.length > 0 && next.length < totalNum);
     } catch (err) {
       if (reqIdRef.current === reqId) {
         if (prev.length > 0) {
